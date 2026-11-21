@@ -23,6 +23,7 @@
 
 | 交互版 | 长文版 | 分类 |
 |---|---|---|
+| 主备集群换 IP | [达梦主备集群换 IP：改两个文件，漏一条备库直接拒连](posts/dm-cluster-change-ip.html) | 高可用与集群 |
 | [慢查询采集：一条命令把现场拍清楚（dmkit）](interactive/dmkit-slow-query-handbook.html) | [达梦慢查询：一条命令把现场拍清楚，再去谈优化](posts/dmkit-slow-query-collect.html) | 性能优化 |
 | — | [达梦审计怎么开：5 条命令能抄，先知道它记不到什么](posts/dm-audit-quickstart.html) | 日常运维 |
 | — | [达梦开通信加密，不用配证书：改一个参数，重启，验证](posts/dm-enable-encrypt-4.html) | 日常运维 |

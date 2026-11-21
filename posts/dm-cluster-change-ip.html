@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>达梦主备集群换 IP：改两个文件，漏一条备库直接拒连 · 达梦手记</title>
+<meta name="description" content="达梦 DM8 数据守护集群换 IP 的实测全过程：IP 只藏在 dmmal.ini 和 dmmonitor.ini 两个文件里（dm.ini 一个都没有）。含正确停启顺序、换完的校验命令，以及漏改一条会出现的 mal_site_process_startup received link not configured in dmmal.ini 报错、主库 SUSPEND 却仍能写入的真实后果。">
+<link rel="stylesheet" href="../assets/site.css">
+<script>
+(function(){
+  var THEMES = ['ink', 'dark'];
+  var NAMES = { ink: '水墨', dark: '墨夜' };
+  // 早期版本把深色主题的内部代号写成 'sar'，这里映射一次，
+  // 免得老访客 localStorage 里存着 'sar' 时主题失效。
+  var ALIAS = { sar: 'dark' };
+  var KEY = 'jc-notes-theme';
+  var cur = 'ink';
+  function norm(v){ return ALIAS[v] || v; }
+  try {
+    var s = norm(localStorage.getItem(KEY));
+    if (s && THEMES.indexOf(s) >= 0) { cur = s; }
+  } catch (e) {}
+  // 支持 ?theme=dark 直接指定配色（便于分享某个配色 / 截图预览）
+  try {
+    var m = location.search.match(/[?&]theme=([\w-]+)/);
+    var t = m ? norm(m[1]) : null;
+    if (t && THEMES.indexOf(t) >= 0) { cur = t; }
+  } catch (e) {}
+  document.documentElement.setAttribute('data-theme', cur);
+
+  window.__applyTheme = function(t){
+    t = norm(t);
+    if (THEMES.indexOf(t) < 0) { t = 'ink'; }
+    document.documentElement.setAttribute('data-theme', t);
+    var el = document.querySelector('.theme-name');
+    if (el) { el.textContent = NAMES[t] || t; }
+    try { localStorage.setItem(KEY, t); } catch (e) {}
+  };
+  window.__cycleTheme = function(){
+    var cur = document.documentElement.getAttribute('data-theme');
+    var i = THEMES.indexOf(cur);
+    window.__applyTheme(THEMES[(i + 1) % THEMES.length]);
+  };
+  document.addEventListener('DOMContentLoaded', function(){
+    window.__applyTheme(cur);
+  });
+})();
+</script>
+<script src="../assets/site.js" defer></script>
+</head>
+<body>
+<nav class="nav">
+  <div class="nav-in">
+    <a class="brand" href="../index.html">
+      <span class="brand-mark">&gt;_</span>
+      <span class="brand-txt">达梦手记</span>
+    </a>
+    <ul class="nav-links">
+      <li><a href="../index.html">目录</a></li>
+      <li><a href="../index.html#cat-高可用与集群">图文版</a></li>
+    </ul>
+    <a class="nav-search" href="../search.html" title="搜索笔记">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5 21 21"/></svg>
+      <span>搜索</span>
+    </a>
+    <button class="theme-btn" type="button" onclick="__cycleTheme()" title="切换配色风格">
+      <span class="theme-dot"></span><span class="theme-name">水墨</span>
+    </button>
+  </div>
+</nav>
+<main class="wrap article">
+  <div class="art-head">
+    <div class="meta">2026-11-21 &nbsp;·&nbsp; 高可用与集群</div>
+    <h1>达梦主备集群换 IP：改两个文件，漏一条备库直接拒连</h1>
+    <span class="cat">高可用与集群</span>
+  </div>
+  <div class="content">
+<blockquote><p><strong>这篇解决什么</strong>：机房搬迁、网段调整、虚拟机重建之后，主备两台机器的 IP 变了。库能起来，但监视器里主库一直 <code>SUSPEND</code>、备库不再更新；或者更糟——集群看起来一切正常，其实备库早就断了。</p>
+<p>全文在一套真实跑起来的 DM8 数据守护上做的，停集群、换网卡、改配置、重启、校验、再把配置改错一遍看它怎么坏，每一步的输出都照抄在下面。</p></blockquote>
+
+<h2>三十秒版：要改的就是这两个文件</h2>
+<div class="tbl-wrap"><table><thead><tr><th>文件</th><th>要改的项</th><th>改几份</th></tr></thead><tbody>
+<tr><td><code>dmmal.ini</code></td><td>每个实例的 <code>MAL_HOST</code>、<code>MAL_INST_HOST</code></td><td><strong>两台机器都要改</strong>（每份里都有全部实例的地址）</td></tr>
+<tr><td><code>dmmonitor.ini</code></td><td><code>MON_DW_IP</code>（改成 <code>新IP:MAL_DW_PORT</code>）</td><td>监视器所在的那一份</td></tr>
+<tr><td><code>dm.ini</code></td><td><strong>没有要改的</strong>——里面一个 IP 都没有</td><td>—</td></tr>
+<tr><td><code>dmarch.ini</code></td><td><strong>没有要改的</strong>——归档按实例名指，不写 IP</td><td>—</td></tr>
+<tr><td>客户端</td><td>JDBC 连接串 / <code>dm_svc.conf</code> 里的地址</td><td>应用侧自己改</td></tr>
+</tbody></table></div>
+<p>就这些。库内部的用户、表、数据、DB_MAGIC 全都不用动，也不需要重建备库。</p>
+<blockquote><p>⚠️ 但顺序有讲究：<strong>必须先把守护进程（dmwatcher）停掉再改配置</strong>。watcher 还活着时改 <code>dmmal.ini</code>，它会拿旧地址继续拉实例、继续报错，你改完看不到效果。</p></blockquote>
+<hr>
+
+<h2>一、先说清这次的实测环境</h2>
+<p>按站点惯例，结论都带边界，不然换到你那儿可能不成立。</p>
+<div class="tbl-wrap"><table><thead><tr><th>项</th><th>实测值</th></tr></thead><tbody>
+<tr><td>达梦版本</td><td>DM8，build <code>03134284552-20260414-322369-20221</code>（<code>dmmonitor V8</code> 4.0）</td></tr>
+<tr><td>操作系统</td><td>CentOS 7.9 x86_64，内存 2.8 GB</td></tr>
+<tr><td>集群形态</td><td>数据守护（DMDataGuard），一组两实例：<code>GRP1</code> / <code>DB1</code>(主) + <code>DB2</code>(备)</td></tr>
+<tr><td>OGUID</td><td><code>102417121</code>（主备必须一致）</td></tr>
+<tr><td>机器</td><td><strong>一台物理机，用两个别名 IP 模拟两台主机</strong>（同一块网卡上 <code>ip addr add</code> 加第二个地址）</td></tr>
+</tbody></table></div>
+<blockquote><p>为什么敢用一台机器模拟？因为「换 IP」这件事改的全是<b>配置里写的地址</b>和<b>网卡上的地址</b>，跟机器是不是同一台无关。两个实例各有自己的端口（5666/5667）、自己的 MAL 端口（5701/5702）、自己的守护端口（5721/5722），通信走的是 IP 而不是本机回环，所以等价。跨机器的同款集群，改法一字不差。</p></blockquote>
+<p>下面回显里的 IP 和安装路径已替换成中性值（<code>192.0.2.x</code> 是文档专用段），<b>端口、错误码、LSN 数字一字未改</b>。</p>
+<div class="tbl-wrap"><table><thead><tr><th>角色</th><th>实例名</th><th>换 IP 前</th><th>换 IP 后</th><th>守护端口</th></tr></thead><tbody>
+<tr><td><strong>主库</strong></td><td><code>DB1</code></td><td>192.0.2.11</td><td><strong>192.0.2.31</strong></td><td>5721</td></tr>
+<tr><td><strong>备库</strong></td><td><code>DB2</code></td><td>192.0.2.12</td><td><strong>192.0.2.32</strong></td><td>5722</td></tr>
+</tbody></table></div>
+<p>数据目录：<code>/dmdata/DAMENG</code>（主）、<code>/dmdata/DAMENG2</code>（备）；安装目录 <code>/opt/dmdbms</code>。你那边路径不同不影响，命令里的路径换成自己的就行。</p>
+<hr>
+
+<h2>二、动手之前：先把 IP 到底藏在哪扫一遍</h2>
+<p>别信「改 dm.ini 里的 MAL_HOST」这类说法。与其记哪些文件要改，不如让机器自己告诉你。停集群之后，一条命令扫整个数据目录：</p>
+<pre class="code"><code class="lang-bash">grep -rl "192\.168\.80" /dmdata 2&gt;/dev/null | grep -v "/log/"</code></pre>
+<p>实测输出（这就是全部答案，一个不多一个不少）：</p>
+<pre class="code"><code>/dmdata/DAMENG/dmmal.ini
+/dmdata/dmmonitor.ini
+/dmdata/DAMENG2/dmmal.ini</code></pre>
+<p>三个文件，两类配置。<code>dm.ini</code> 不在里面——特意单独查了一次：</p>
+<pre class="code"><code class="lang-bash">grep -cE "MAL_HOST|MAL_INST_HOST" /dmdata/DAMENG/dm.ini
+# 输出：0</code></pre>
+<blockquote><p>💡 DM8 把 MAL（实例间通信）的配置拆到了独立的 <code>dmmal.ini</code> 里，<code>dm.ini</code> 只留一个开关 <code>MAL_INI = 1</code>。很多老教程写「改 dm.ini 的 MAL_HOST」，是 DM7 或更早的口径，照着改会白忙一场——<b>dm.ini 里根本没这个参数</b>。</p></blockquote>
+<p>为什么两台机器都要改？因为每份 <code>dmmal.ini</code> 里都列了<b>全部实例</b>的地址，不是只写自己：</p>
+<pre class="code"><code>[MAL_INST1]
+MAL_INST_NAME     = DB1
+MAL_HOST          = 192.0.2.11      # ← 主库地址
+MAL_PORT          = 5701
+MAL_INST_HOST     = 192.0.2.11
+MAL_INST_PORT     = 5666
+MAL_INST_DW_PORT  = 5711
+MAL_DW_PORT       = 5721
+
+[MAL_INST2]
+MAL_INST_NAME     = DB2
+MAL_HOST          = 192.0.2.12      # ← 备库地址
+MAL_PORT          = 5702
+MAL_INST_HOST     = 192.0.2.12
+MAL_INST_PORT     = 5667
+MAL_INST_DW_PORT  = 5712
+MAL_DW_PORT       = 5722</code></pre>
+<p>主库那份里有备库地址，备库那份里有主库地址，所以<b>只要有一台的地址没更新，这条链路就断</b>。这就是后面「漏改会怎样」那一节的伏笔。</p>
+
+<h3>顺手认一下这四类端口，换完排查要用</h3>
+<div class="tbl-wrap"><table><thead><tr><th>参数</th><th>实测值</th><th>干什么的</th></tr></thead><tbody>
+<tr><td><code>MAL_INST_PORT</code></td><td>5666 / 5667</td><td>数据库服务端口，和应用连的是同一个</td></tr>
+<tr><td><code>MAL_PORT</code></td><td>5701 / 5702</td><td>MAL 通信端口，实例之间传数据用</td></tr>
+<tr><td><code>MAL_INST_DW_PORT</code></td><td>5711 / 5712</td><td>实例给 watcher 报告状态用的端口</td></tr>
+<tr><td><code>MAL_DW_PORT</code></td><td>5721 / 5722</td><td><strong>watcher 的监听端口</strong>，监视器连的就是它</td></tr>
+</tbody></table></div>
+<p>换 IP 只改地址，这四个端口一个都不用动。监视器配置里 <code>MON_DW_IP</code> 后面跟的 <code>:5721</code>，就是 <code>MAL_DW_PORT</code>，别写成数据库端口 5666——写错了监视器直接连不上，两个数字长得像，现场很容易串。</p>
+<hr>
+
+<h2>三、换 IP 的完整操作：七步</h2>
+<p>下面的顺序是实测跑通的那一遍。<b>先停后改、改完再起</b>，别边跑边改。</p>
+
+<h3>第 1 步：确认换之前集群是健康的</h3>
+<p>带着一身毛病换 IP，改完分不清是新问题还是老问题。先在监视器里看一眼：</p>
+<pre class="code"><code>show global info</code></pre>
+<pre class="code"><code>DW_IP           MAL_DW_PORT  WTIME                WTYPE     WCTLSTAT  WSTATUS  INAME  INST_OK  N_EP  N_OK  ISTATUS  IMODE    RTYPE     RSTAT
+192.0.2.11      5721         2026-11-21 14:19:30  GLOBAL    VALID     OPEN     DB1    OK       1     1     OPEN     PRIMARY  REALTIME  VALID
+192.0.2.12      5722         2026-11-21 14:19:30  GLOBAL    VALID     OPEN     DB2    OK       1     1     OPEN     STANDBY  REALTIME  VALID</code></pre>
+<p>要盯的就三样：两边 <code>RSTAT</code> 都是 <code>VALID</code>、<code>RTYPE</code> 是 <code>REALTIME</code>、两边 <code>FLSN</code> 一致（这次都是 49121）。</p>
+
+<h3>第 2 步：停掉监视器、watcher、再停库</h3>
+<p>顺序是<b>监视器 → watcher → dmserver</b>，反过来的话 watcher 会把刚停掉的实例又拉起来。</p>
+<pre class="code"><code class="lang-bash"># 1) 停监视器（确认监视器一般是常驻服务/后台进程）
+pkill -f dmmonitor
+
+# 2) 停 watcher
+pkill -f dmwatcher
+
+# 3) 停两个实例
+pkill -TERM -f "dmserver /dmdata/DAMENG/dm.ini"
+pkill -TERM -f "dmserver /dmdata/DAMENG2/dm.ini"
+
+# 4) 确认真的都停了，再往下走
+ps -ef | grep -E "dmwatcher|dmmonitor|dmserver /dmdata" | grep -v grep</code></pre>
+<blockquote><p>监视器里敲 <code>stop group</code> 也能停整个组，由它保证先主后备。但这次要连 watcher 一起停，手工停更直接。<b>关键是别在 watcher 活着的时候去改配置</b>。</p></blockquote>
+<p>停完顺手查一眼有没有残留信号量，某些异常退出会留下，导致下一次启动报 <code>[EID:306]instance DB1 is running</code>：</p>
+<pre class="code"><code class="lang-bash">ipcs -s | grep 0x04565353
+# 有残留就清掉（&lt;semid&gt; 换成上一条输出的第二列）
+# ipcrm -s &lt;semid&gt;</code></pre>
+
+<h3>第 3 步：改 dmmal.ini，两台都改</h3>
+<p>用 <code>sed</code> 批量替换最不容易漏，主备两份一起改：</p>
+<pre class="code"><code class="lang-bash">sed -i 's/192\.168\.80\.11/192.0.2.31/g; s/192\.168\.80\.12/192.0.2.32/g' /dmdata/DAMENG/dmmal.ini
+sed -i 's/192\.168\.80\.11/192.0.2.31/g; s/192\.168\.80\.12/192.0.2.32/g' /dmdata/DAMENG2/dmmal.ini</code></pre>
+<blockquote><p>按你自己环境改这两个 IP 的替换串。<b>别只改一台</b>，改完两台都 <code>grep</code> 一遍再往下走。</p></blockquote>
+
+<h3>第 4 步：改 dmmonitor.ini</h3>
+<pre class="code"><code class="lang-bash">sed -i 's/192\.168\.80\.11/192.0.2.31/g; s/192\.168\.80\.12/192.0.2.32/g' /dmdata/dmmonitor.ini
+grep MON_DW_IP /dmdata/dmmonitor.ini</code></pre>
+<p>改完应该长这样：</p>
+<pre class="code"><code>[GRP1]
+MON_INST_OGUID     = 102417121
+MON_DW_CONFIRM     = 1
+MON_DW_IP = 192.0.2.31:5721
+MON_DW_IP = 192.0.2.32:5722</code></pre>
+<blockquote><p>⚠️ 这里有个一眼看不出的坑：<code>MON_INST_OGUID</code> 必须写在 <code>[GRP1]</code> 段<b>里面</b>。写到段头前面（也就是文件第 1 行），监视器直接拒读：</p>
+<pre class="code"><code>Read ini file(/dmdata/dmmonitor.ini) error in line 1, code(-802)
+DMMONITOR[4.0] V8
+Read ini failed, please check the ini path(/dmdata/dmmonitor.ini) or invalid configuration or permission denied!</code></pre>
+<p>段名也不是随便起的，<b>要和 <code>dmwatcher.ini</code> 里的组名一致</b>（这里是 <code>GRP1</code>）。实测段名写成 <code>[MON1]</code>、OGUID 也对，照样连不上，报：</p>
+<pre class="code"><code>dmmonitor(mid:1279807773) create link to dmwatcher(192.0.2.31:5721) error, code=-9402, please check configuration!!!
+dmmonitor(mid:1279807773) create link to dmwatcher(192.0.2.31:5721) error, code=-6010, oguid or group_name mismatch, please check configuration!!!</code></pre></blockquote>
+
+<h3>第 5 步：换网卡地址</h3>
+<p>这一步按你实际做法来（改网卡配置文件 / 云平台上换弹性 IP / 虚拟机改虚拟网络）。临时验证可以直接加地址：</p>
+<pre class="code"><code class="lang-bash">ip addr add 192.0.2.31/24 dev eth0
+ip addr add 192.0.2.32/24 dev eth0
+ip -4 addr show eth0 | grep inet</code></pre>
+<p>确认旧地址确实没了，新地址能 ping 通、能 ssh 上去，再继续。<b>远程操作的话，先确认新地址可达再摘旧地址</b>，不然会把自己关在门外。</p>
+
+<h3>第 6 步：起主库，起 watcher</h3>
+<p>主库先起来并打开（<code>alter database open force</code> 是因为此刻还没有 watcher 接管，普通 <code>open</code> 会被拒）：</p>
+<pre class="code"><code class="lang-bash">/opt/dmdbms/bin/dmserver /dmdata/DAMENG/dm.ini &amp;</code></pre>
+<pre class="code"><code>SQL&gt; alter database open force;
+executed successfully
+SQL&gt; select status$, mode$ from v$instance;
+STATUS$  MODE$
+-------  -------
+OPEN     PRIMARY</code></pre>
+<p>然后起两个 watcher（用 <code>systemd-run</code> 之类的托管方式，别挂在 ssh 会话里，一断线就被带走）：</p>
+<pre class="code"><code class="lang-bash">systemd-run --unit=dmw-db1 --uid=dmdba --gid=dinstall \
+  --setenv=LD_LIBRARY_PATH=/opt/dmdbms/bin \
+  /opt/dmdbms/bin/dmwatcher /dmdata/DAMENG/dmwatcher.ini
+
+systemd-run --unit=dmw-db2 --uid=dmdba --gid=dinstall \
+  --setenv=LD_LIBRARY_PATH=/opt/dmdbms/bin \
+  /opt/dmdbms/bin/dmwatcher /dmdata/DAMENG2/dmwatcher.ini</code></pre>
+<blockquote><p><strong>备库不用手工起。</strong>备库的 watcher 会按 <code>dmwatcher.ini</code> 里的 <code>INST_STARTUP_CMD</code> 自己把它拉起来，而且是 <code>mount</code> 方式——这正是数据守护要的状态。起来后 <code>ps</code> 里能看到多一行：</p>
+<pre class="code"><code>dmdba 27307 1 5 14:21 ? 00:00:00 /opt/dmdbms/bin/dmserver /dmdata/DAMENG2/dm.ini mount</code></pre></blockquote>
+
+<h3>第 7 步：起确认监视器，然后校验</h3>
+<p>生产上监视器要用<b>确认模式</b>（<code>MON_DW_CONFIRM = 1</code>）常驻。这一点在换 IP 场景特别重要，原因见下一节。</p>
+<pre class="code"><code class="lang-bash">systemd-run --unit=dmmon --uid=dmdba --gid=dinstall \
+  --setenv=LD_LIBRARY_PATH=/opt/dmdbms/bin \
+  /opt/dmdbms/bin/dmmonitor /dmdata/dmmonitor.ini</code></pre>
+<p>等二三十秒，再开一个普通监视器看结果：</p>
+<pre class="code"><code>show global info</code></pre>
+<pre class="code"><code>GROUP   OGUID       MON_CONFIRM  MODE   MPP_FLAG
+GRP1    102417121   FALSE        AUTO   FALSE
+
+DW_IP           MAL_DW_PORT  WTIME                WTYPE   WCTLSTAT  WSTATUS  INAME  INST_OK  ISTATUS  IMODE    RTYPE     RSTAT
+192.0.2.31      5721         2026-11-21 14:24:58  GLOBAL  VALID     OPEN     DB1    OK       OPEN     PRIMARY  REALTIME  VALID
+192.0.2.32      5722         2026-11-21 14:24:58  GLOBAL  VALID     OPEN     DB2    OK       OPEN     STANDBY  REALTIME  VALID</code></pre>
+<p>地址已经是新 IP，两边 <code>RSTAT</code> 都 <code>VALID</code>，<code>FLSN</code> 又回到一致（都是 49278）。<b>到这儿换 IP 就算完了。</b></p>
+<p>再做一次真实写入验证，别只看状态表：</p>
+<pre class="code"><code class="lang-bash"># 主库写
+disql SYSDBA/******@127.0.0.1:5666
+SQL&gt; insert into t_dwip values(2,'after ip change');
+SQL&gt; commit;
+
+# 备库读（备库 open 状态可查）
+disql SYSDBA/******@127.0.0.1:5667
+SQL&gt; select * from t_dwip order by id;</code></pre>
+<pre class="code"><code>LINEID  ID  MEMO
+------  --  ---------------
+1       1   before ip change
+2       2   after ip change</code></pre>
+<p>备库能看到新写进去的那行，实时归档就是通的。<b>注意有毫秒级延迟</b>，紧接着查可能差一条，等几秒再看。</p>
+<hr>
+
+<h2>四、漏改会怎样：备库不吭声，主库挂起，业务照写</h2>
+<p>这一节是这次实测里最有价值的部分。我把备库的 <code>dmmal.ini</code> 里主库地址故意改回<b>旧 IP</b>，模拟「只改了一台」的现场，然后重启备库。</p>
+<p>集群表面上是起来了，主库 <code>OPEN/PRIMARY</code>，备库 <code>OPEN/STANDBY</code>，看着挺像回事。但备库的数据库日志里是这句：</p>
+<pre class="code"><code>2026-11-21 14:22:54.677 [INFO]  mal_site_process_startup received link from ::ffff:192.0.2.31
+2026-11-21 14:22:54.677 [WARNING] mal_site_process_startup received link not configured in dmmal.ini</code></pre>
+<p>读法：主库（新地址 <code>192.0.2.31</code>）主动连过来了，但<b>备库的 <code>dmmal.ini</code> 里没有这个地址的条目，直接拒接</b>。这条 WARNING 每 10 秒刷一次，一直刷。</p>
+<p>然后主库这边：</p>
+<pre class="code"><code>DW_IP           MAL_DW_PORT  WTIME                WTYPE   WCTLSTAT  WSTATUS      INAME  ISTATUS  IMODE    RSTAT
+192.0.2.31      5721         2026-11-21 14:23:07  GLOBAL  VALID     MON CONFIRM  DB1    SUSPEND  PRIMARY  VALID</code></pre>
+<p>主库的 <code>ISTATUS</code> 变成 <code>SUSPEND</code>，<code>WSTATUS</code> 是 <code>MON CONFIRM</code>——它在等监视器确认，因为备库失联了，它不知道该不该继续当主库。</p>
+
+<h3>最坑的地方：业务还能写</h3>
+<p>按常理，主库挂起了业务应该卡住。实测并不是：</p>
+<pre class="code"><code>SQL&gt; select status$, mode$ from v$instance;
+STATUS$  MODE$
+-------  -------
+SUSPEND  PRIMARY
+
+SQL&gt; insert into t_dwip values(3,'while suspended');
+affect rows 1
+used time: 0.350(ms)</code></pre>
+<p><b>0.35 毫秒，写入成功。</b>应用侧一点感觉都没有，监控告警也不会响（数据库没挂、连接没断、SQL 没报错）。但这段时间里，备库一条日志都没收到——<b>你等于在裸奔，而且不知道自己裸奔了</b>。</p>
+<p>这正是「漏改一个地址」最危险的地方：它不是故障，是<b>静默降级</b>。等你发现，往往是主库真出事要切备库的那一刻。</p>
+
+<h3>怎么恢复</h3>
+<p>把地址改回来、重启备库，主库仍会停在 <code>SUSPEND / MON CONFIRM</code>，不会自己好——它在等人点头。这时候起一个<b>确认监视器</b>（<code>MON_DW_CONFIRM = 1</code>），它会自动确认：</p>
+<pre class="code"><code class="lang-bash">systemd-run --unit=dmmon --uid=dmdba --gid=dinstall \
+  --setenv=LD_LIBRARY_PATH=/opt/dmdbms/bin \
+  /opt/dmdbms/bin/dmmonitor /dmdata/dmmonitor_confirm.ini</code></pre>
+<p>实测启动后不到半分钟：</p>
+<pre class="code"><code>192.0.2.31  5721  2026-11-21 14:24:58  GLOBAL  VALID  OPEN  DB1  OPEN  PRIMARY  REALTIME  VALID
+192.0.2.32  5722  2026-11-21 14:24:58  GLOBAL  VALID  OPEN  DB2  OPEN  STANDBY  REALTIME  VALID</code></pre>
+<p>主库从 <code>SUSPEND</code> 回到 <code>OPEN</code>，两边 FLSN 追平。而且断链期间写进去的第 3 条数据，备库也补上了：</p>
+<pre class="code"><code>LINEID  ID  MEMO
+------  --  ---------------
+1       1   before ip change
+2       2   after ip change
+3       3   while suspended</code></pre>
+<blockquote><p>💡 一份集群只能有<b>一个</b>确认监视器。生产上就让它常驻，别等出事了才去起。</p></blockquote>
+<hr>
+
+<h2>五、换完还要做什么</h2>
+<div class="tbl-wrap"><table><thead><tr><th>对象</th><th>要做什么</th></tr></thead><tbody>
+<tr><td>应用连接</td><td>改 JDBC 连接串 / <code>dm_svc.conf</code> 里的地址。用了 VIP 或域名的，改解析即可，应用不用动</td></tr>
+<tr><td>备份脚本</td><td>脚本里如果写死了 IP（<code>disql SYSDBA/***@旧IP:5666</code>），一并改</td></tr>
+<tr><td>监控/Zabbix/Prometheus</td><td>采集目标地址要更新，不然换完 IP 监控就「全绿」了——因为它连不上，不是因为它健康</td></tr>
+<tr><td>防火墙</td><td>新网段到 5666/5667/5701/5702/5711/5712/5721/5722 要放通。全在内网也别省这步</td></tr>
+<tr><td>主机名解析</td><td><code>MAL_HOST</code> 如果写的是主机名，改 <code>/etc/hosts</code> 或 DNS；写 IP 就没这问题（推荐写 IP）</td></tr>
+</tbody></table></div>
+<hr>
+
+<h2>六、FAQ</h2>
+
+<h3>Q：dm.ini 里真的没有 MAL_HOST？我明明见过</h3>
+<p>DM8 的实例间通信参数拆在 <code>dmmal.ini</code>，<code>dm.ini</code> 里只有开关 <code>MAL_INI = 1</code>。实测 <code>grep -cE "MAL_HOST|MAL_INST_HOST" dm.ini</code> 返回 <code>0</code>。你见过的可能是 DM7 的文档，或者别的产品的配置。以你自己机器上的 <code>grep</code> 结果为准。</p>
+
+<h3>Q：只改主库那一份 dmmal.ini 行不行？</h3>
+<p>不行。每份 <code>dmmal.ini</code> 都列了全部实例的地址，主库那份里有备库地址、备库那份里有主库地址。只改一台，链路照样断——实测就是备库报 <code>received link not configured in dmmal.ini</code>。</p>
+
+<h3>Q：换 IP 要不要重建备库？</h3>
+<p>不用。IP 只是通信地址，库的身份是 <code>DB_MAGIC</code> 和 <code>OGUID</code>，这两样一个字节都没变。实测换完 IP 备库直接接着应用归档，FLSN 从 49121 一路跟到 49278，中间没补数据、没重建。</p>
+
+<h3>Q：为什么监听显示的是 <code>[::]</code> / <code>0.0.0.0</code>，不是具体 IP？</h3>
+<pre class="code"><code>LISTEN 0 128 [::]:5666 [::]:*     # 数据库
+LISTEN 0 128 [::]:5721 [::]:*     # watcher</code></pre>
+<p>达梦默认不把监听绑在某个具体 IP 上，所以<b>换 IP 不影响监听</b>，这也是为什么很多人换完 IP 发现「端口还在听，以为没事」。真正卡人的是配置里写死的<b>对端地址</b>，不是监听地址。</p>
+
+<h3>Q：监视器里一直显示 <code>MON CONFIRM</code>，主库不动了</h3>
+<p>意思是「等你确认」。起一个 <code>MON_DW_CONFIRM = 1</code> 的确认监视器，它自动确认；没有确认监视器就必须手工在监视器里执行 <code>login</code> 后 <code>open database</code>。换 IP 之后如果主库一直 SUSPEND，先怀疑这个。</p>
+
+<h3>Q：换完 IP 两边 FLSN 差了几百，要不要管？</h3>
+<p>先看差值是不是还在扩大。</p>
+<div class="tbl-wrap"><table><thead><tr><th>现象</th><th>判断</th></tr></thead><tbody>
+<tr><td>业务在跑，差值几十到几百且不扩大</td><td>正常，实时归档有毫秒级延迟</td></tr>
+<tr><td>差值固定不动，备库 RSTAT 还是 VALID</td><td>业务停了，正常</td></tr>
+<tr><td>差值持续扩大</td><td>归档链路断了，回上面查 <code>dmmal.ini</code> 和 <code>received link not configured</code></td></tr>
+<tr><td>确认监视器点了头、差值仍不收敛</td><td>主库的归档文件可能已被清理，备库补不上，得从备份重搭备库</td></tr>
+</tbody></table></div>
+
+<h3>Q：MAL_HOST 写 IP 还是写主机名？</h3>
+<p>建议写 IP。写主机名要在每台机器上维护 <code>/etc/hosts</code> 或 DNS，换 IP 时反而多一处要改、还容易踩 DNS 缓存。写 IP 的话，换 IP 就是改 <code>dmmal.ini</code> 里的两个字段，一目了然。</p>
+
+<h3>Q：这个改法在别的版本上通用吗？</h3>
+<p>实测版本是 DM8 build <code>03134284552-20260414-322369-20221</code>。<code>dmmal.ini</code> / <code>dmmonitor.ini</code> 这套结构在 DM8 各小版本间是稳定的，但有两处会随版本变：<code>dmmonitor.ini</code> 的段名规则、以及监视器支持的命令集（这台 <code>dmmonitor V8</code> 4.0 的 <code>help</code> 里已经有 raft 相关参数）。<b>换别的版本前，先 <code>dmmonitor</code> 不带参数跑一次看它自己打印的用法，比照文档靠谱。</b></p>
+<hr>
+
+<h2>七、一张图记住顺序</h2>
+<pre class="code"><code>停监视器 → 停 watcher → 停两库
+      ↓
+改 dmmal.ini（主备两份）+ dmmonitor.ini
+      ↓
+换网卡 IP（先确认新地址可达）
+      ↓
+起主库 → 起两个 watcher（备库由 watcher 拉起）
+      ↓
+起确认监视器（MON_DW_CONFIRM=1）→ show global info 校验
+      ↓
+主库写一条、备库查得到 = 完事</code></pre>
+<p>全程不需要动 <code>dm.ini</code>、<code>dmarch.ini</code>、<code>dmwatcher.ini</code>，也不需要重建备库。</p>
+<p>最后提醒一句：这次最该记住的不是那几个 <code>sed</code>，而是<b>漏改之后集群不会报错、业务不会卡、备库只是不再更新</b>。换完 IP 一定要按第 7 步做一次真实写入验证，别只看状态表绿不绿。</p>
+  </div>
+  <section class="contact" hidden>
+  <details class="contact-fold">
+      <summary>要我微信？点开看二维码（不点也行）</summary>
+      <div class="contact-qr">
+        <img src="../assets/wechat-qr.png" alt="微信二维码" width="120" height="120" loading="lazy">
+        <span>扫了备注「达梦」<br>不备注我也加</span>
+      </div>
+    </details>
+  <div class="contact-body">
+    <h3>卡在某一步了？</h3>
+    <p>把<b>卡在第几步</b>、报错原文、版本号发我 —— 这三样就够判断了，不用发 <code>dm.ini</code> 或任何配置文件。</p>
+    <p class="contact-mail">邮件：<a href="mailto:jiang-chuang@qq.com">jiang-chuang@qq.com</a></p>
+    <p class="contact-fine">现象和这几步都对不上？说明可能是版本或环境差异，把已经试过的命令和结果说一下，我能判断是文档该补，还是得单独看。<br>想让答案别人也能查到？在 <a href="https://gitee.com/jiangchuang/blog/issues" target="_blank" rel="noopener">Gitee 仓库</a> 提 issue，回复公开可查。</p>
+  </div>
+</section>
+  <div class="art-foot">
+    <a href="../index.html">← 返回目录</a>
+    <span></span>
+  </div>
+</main>
+<footer>
+  <div class="wrap foot">
+    <p class="quote">纸上得来终觉浅，绝知此事要躬行。</p>
+    <p>达梦手记</p>
+    <p>联系：<a href="mailto:jiang-chuang@qq.com">jiang-chuang@qq.com</a></p>
+    <p><a href="../about.html">本站说明</a> · <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener">渝ICP备2026027352号-1</a> · <a href="https://beian.mps.gov.cn/#/query/webSearch?code=50010602505382" target="_blank" rel="noopener noreferrer"><img src="../assets/img/gongan-beian.png" alt="" style="height:16px;vertical-align:-3px;margin-right:4px">渝公网安备50010602505382号</a></p>
+  </div>
+</footer>
+</body>
+</html>
