@@ -207,10 +207,19 @@ STARTUP  OK  DB2  OPEN  STANDBY</code></pre>
 <p>执行切换前确认三件事：</p>
 <ol><li>监视器里已经 <code>login</code>。若刚才重启过实例，执行时可能提示「未登录监视器或服务器公钥发生变化，请重新登录!」，遇到就重新 <code>login</code> 一次（部分版本并不需要重登）</li><li><code>show</code> 显示两个实例都是 <code>OPEN</code>；停机窗口内（业务已停）两侧 FLSN/CLSN 应基本一致</li><li>用普通监视器（<code>MON_DW_CONFIRM = 0</code>）同样可以执行 <code>switchover</code></li></ol>
 <blockquote><p><b>两个容易搞错的点</b></p>
-<p>一、不必为了操作监视器而停掉确认监视器。一个集群只能有一个确认监视器，但可以有多个普通监视器。普通监视器「仅用于监控守护系统状态与执行手动切换命令」（官方原文），<code>stop group</code>、<code>startup group</code>、<code>switchover</code> 都能用。需要临时操作时，复制一份配置把 <code>MON_DW_CONFIRM</code> 改成 <code>0</code> 起一个即可。停掉正在服务的确认监视器，反而会制造一段「无确认监视器」的风险窗口。</p>
-<pre class="code"><code class="lang-bash"># 用普通监视器配置连上去（可与其他监视器共存）
+<p>一、不必为了操作监视器而停掉确认监视器。一个集群只能有一个确认监视器，但可以有多个普通监视器。普通监视器「仅用于监控守护系统状态与执行手动切换命令」（官方原文），<code>stop group</code>、<code>startup group</code>、<code>switchover</code> 都能用。需要临时操作时，起一个普通监视器即可。停掉正在服务的确认监视器，反而会制造一段「无确认监视器」的风险窗口。</p>
+<p>普通监视器的配置不用现造，<b>先 <code>ls dmmonitor*</code> 看一眼：目录里已经有 <code>dmmonitor_manual.ini</code>，就直接用它</b>——达梦部署时常会留这一份，名字里的 <code>manual</code> 指的就是手动模式，正是这个用途。用之前 <code>grep MON_DW_CONFIRM</code> 确认它是 <code>0</code>：名字对不代表内容对，也可能被人改过。目录里没有，再从确认监视器的配置复制一份改。</p>
+<pre class="code"><code class="lang-bash"># 先看有没有现成的
+ls dmmonitor*
+
+# 路一：已有 manual 配置，直接用（先确认是 0）
+grep MON_DW_CONFIRM dmmonitor_manual.ini
+./dmmonitor dmmonitor_manual.ini
+
+# 路二：没有现成的，复制确认监视器配置再改 MON_DW_CONFIRM
 sed 's/^MON_DW_CONFIRM.*/MON_DW_CONFIRM = 0/' dmmonitor.ini &gt; dmmonitor_normal.ini
-./dmmonitor path=./dmmonitor_normal.ini</code></pre>
+./dmmonitor dmmonitor_normal.ini</code></pre>
+<p>顺带说一句路径前的 <code>path=</code>：可带可不带，<code>./dmmonitor path=./dmmonitor_normal.ini</code> 和 <code>./dmmonitor ./dmmonitor_normal.ini</code> 实测都能起来。你从 <code>ps -ef</code> 里抄命令时会看到 <code>path=</code>，那是它自己改写过的进程参数，不是必须的语法。</p>
 <p>二、<code>DW_MODE = AUTO</code> 不影响计划内切换。<code>AUTO</code> 只决定主库故障时备库是否自动接管，与人工发起 <code>switchover</code> 无关。实测在 AUTO 模式下执行 <code>switchover</code> 完全正常。</p></blockquote>
 <p>切换命令会要求二次确认，输入 <code>YES</code> 后才真正执行：</p>
 <pre class="code"><code>此操作需谨慎, 将会导致主库发生切换, 是否继续使用GRP1.DB2执行SWITCHOVER操作(YES/NO/Y/N)?
