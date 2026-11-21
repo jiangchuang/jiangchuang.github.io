@@ -144,6 +144,10 @@ dmmonitor_auto.ini    dmmonitor_manual.ini</code></pre>
 <p>敲到 <code>dmmonitor_</code> 连按两下 Tab，它会列出该目录下的候选。这里有两个：<code>dmmonitor_auto.ini</code> 是自动模式配置，<code>dmmonitor_manual.ini</code> 是手动模式配置。演示用的是 <code>auto</code>。</p></blockquote>
 <p>回车后进入监视器自己的交互界面，提示符会变成：</p>
 <pre class="code"><code>[monitor]</code></pre>
+<p>它不是 <code>DM Monitor&gt;</code>，也不是 <code>monitor&gt;</code>——这两种写法网上都能搜到，实测都不是。真实屏幕上 <code>[monitor]</code> 后面紧跟时间戳和日志正文，刚连上时是这样：</p>
+<pre class="code"><code>[monitor]         2026-11-21 14:31:00:008: DMMONITOR[4.0] V8
+[monitor]         2026-11-21 14:31:00:011: DMMONITOR[4.0] IS READY.</code></pre>
+<p>所以「<code>[monitor]</code> 后面一长串」不是报错，是它自己在逐条回话；等它回完、光标停在 <code>[monitor]</code> 后面不动了，才是轮到你敲命令。</p>
 <blockquote><p>⚠️ 后面所有命令都是在 <code>[monitor]</code> 提示符下敲的，不是操作系统命令，别敲到 shell 里去。</p></blockquote>
 <h3>第 4 步：看一眼集群状态</h3>
 <pre class="code"><code>show</code></pre>
