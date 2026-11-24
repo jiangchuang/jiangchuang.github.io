@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>达梦集群体检：这套是读写分离还是普通主备？四个判据，两个是错的 · 达梦手记</title>
+<meta name="description" content="怎么判断一套达梦 DM8 集群是读写分离还是普通数据守护？实测 V$LICENSE 的 CLUSTER_TYPE 四位授权位（1111 的逐位含义）、V$DM_ARCH_INI 的 ARCH_WAIT_APPLY 与 ARCH_TYPE，并用 REALTIME+0、REALTIME+1、TIMELY+1 三组对照证明：备库可读不等于读写分离，ARCH_WAIT_APPLY=1 也不等于。含 -710、-510、-516、-720 原始报错和强一致模式的写入耗时对比。">
+<link rel="stylesheet" href="../assets/site.css">
+<script>
+(function(){
+  var THEMES = ['ink', 'dark'];
+  var NAMES = { ink: '水墨', dark: '墨夜' };
+  var ALIAS = { sar: 'dark' };
+  var KEY = 'jc-notes-theme';
+  var cur = 'ink';
+  function norm(v){ return ALIAS[v] || v; }
+  try {
+    var s = norm(localStorage.getItem(KEY));
+    if (s && THEMES.indexOf(s) >= 0) { cur = s; }
+  } catch (e) {}
+  try {
+    var m = location.search.match(/[?&]theme=([\w-]+)/);
+    var t = m ? norm(m[1]) : null;
+    if (t && THEMES.indexOf(t) >= 0) { cur = t; }
+  } catch (e) {}
+  document.documentElement.setAttribute('data-theme', cur);
+
+  window.__applyTheme = function(t){
+    t = norm(t);
+    if (THEMES.indexOf(t) < 0) { t = 'ink'; }
+    document.documentElement.setAttribute('data-theme', t);
+    var el = document.querySelector('.theme-name');
+    if (el) { el.textContent = NAMES[t] || t; }
+    try { localStorage.setItem(KEY, t); } catch (e) {}
+  };
+  window.__cycleTheme = function(){
+    var cur = document.documentElement.getAttribute('data-theme');
+    var i = THEMES.indexOf(cur);
+    window.__applyTheme(THEMES[(i + 1) % THEMES.length]);
+  };
+  document.addEventListener('DOMContentLoaded', function(){
+    window.__applyTheme(cur);
+  });
+})();
+</script>
+<script src="../assets/site.js" defer></script>
+</head>
+<body>
+<nav class="nav">
+  <div class="nav-in">
+    <a class="brand" href="../index.html">
+      <span class="brand-mark">&gt;_</span>
+      <span class="brand-txt">达梦手记</span>
+    </a>
+    <ul class="nav-links">
+      <li><a href="../index.html">目录</a></li>
+      <li><a href="../index.html#cat-高可用与集群">图文版</a></li>
+    </ul>
+    <a class="nav-search" href="../search.html" title="搜索笔记">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5 21 21"/></svg>
+      <span>搜索</span>
+    </a>
+    <button class="theme-btn" type="button" onclick="__cycleTheme()" title="切换配色风格">
+      <span class="theme-dot"></span><span class="theme-name">水墨</span>
+    </button>
+  </div>
+</nav>
+<main class="wrap article">
+  <div class="art-head">
+    <div class="meta">2026-11-24 &nbsp;·&nbsp; 高可用与集群</div>
+    <h1>达梦集群体检：这套是读写分离还是普通主备？四个判据，两个是错的</h1>
+    <span class="cat">高可用与集群</span>
+  </div>
+  <div class="content">
+<blockquote><p><strong>这篇解决什么</strong>：接手一套别人搭的达梦集群，或者交接文档丢了，只剩一个数据库连接。要回答"这是读写分离还是普通数据守护"——评测要写、巡检表要填、迁移方案要定，答错了后面全错。</p>
+<p>网上的答案基本是两条：看 <code>CLUSTER_TYPE</code>、看 <code>ARCH_WAIT_APPLY</code>。我照着查了，然后把这套集群改成三种配置分别实测——结论是<b>这两条都不足以定论</b>，其中一条甚至只反映"你能搭什么"，不反映"你现在是什么"。</p>
+<p>下面所有回显都是在一套真跑起来的 DM8 主备上敲出来的，改配置、重启、对照，三组实验摆在一起看。</p></blockquote>
+
+<h2>三十秒版：三条 SQL，一张表定性</h2>
+<pre class="code"><code class="lang-sql">-- ① 这台机器被授权搭哪些集群（背景条件，不是结论）
+SELECT SERIES_NO, CLUSTER_TYPE, EXPIRED_DATE, AUTHORIZED_CUSTOMER
+  FROM V$LICENSE;
+
+-- ② 归档链路长什么样（形态的主要线索）
+SELECT ARCH_NAME, ARCH_TYPE, ARCH_DEST, ARCH_IS_VALID, ARCH_WAIT_APPLY
+  FROM V$DM_ARCH_INI;
+
+-- ③ 备库是开着还是只挂着（排除法用）
+SELECT STATUS$, MODE$ FROM V$INSTANCE;</code></pre>
+<p>读法：</p>
+<div class="tbl-wrap"><table><thead><tr><th>看到什么</th><th>说明什么</th><th>能不能定论</th></tr></thead><tbody>
+<tr><td><code>CLUSTER_TYPE</code> 第 3 位是 <code>0</code></td><td>这套库<b>没被授权</b>做读写分离</td><td><strong>能</strong>——直接排除</td></tr>
+<tr><td><code>CLUSTER_TYPE</code> 第 3 位是 <code>1</code></td><td>只是"允许搭"，不代表现在就是</td><td>不能，只是前提</td></tr>
+<tr><td><code>ARCH_TYPE = TIMELY</code></td><td>即时归档，读写分离的默认配置</td><td>强线索，不等于结论</td></tr>
+<tr><td><code>ARCH_TYPE = REALTIME</code></td><td>实时归档，普通主备的默认配置</td><td>强线索，不等于结论</td></tr>
+<tr><td><code>ARCH_WAIT_APPLY = 1</code></td><td>强一致：主库等备库重演完才返回</td><td><strong>不能</strong>——普通主备也能设 1</td></tr>
+<tr><td>备库 <code>MODE$ = MOUNT</code></td><td>备库连查都不能查</td><td><strong>能</strong>——一定不是读写分离</td></tr>
+<tr><td>备库 <code>MODE$ = OPEN</code></td><td>备库可读</td><td><strong>不能</strong>——普通主备也这样</td></tr>
+</tbody></table></div>
+<p>只有两条是"一票否决"：<b>授权位为 0</b>、<b>备库 MOUNT</b>。其余的都要组合看，最后一条判据还不在数据库里——在客户端。</p>
+<hr>
+
+<h2>一、先说清这次的实测环境</h2>
+<p>结论都带边界，换到你那儿不一定成立，所以先把边界写出来。</p>
+<div class="tbl-wrap"><table><thead><tr><th>项</th><th>实测值</th></tr></thead><tbody>
+<tr><td>达梦版本</td><td>DM8，build <code>03134284172-20260803-340005-20093 Pack65</code></td></tr>
+<tr><td>操作系统</td><td>CentOS 7.9 x86_64，内存 3.7 GB</td></tr>
+<tr><td>授权</td><td>厂商试用企业版，<code>SERVER_TYPE=3</code>，到期 <code>2027-08-03</code></td></tr>
+<tr><td>集群</td><td>一组两实例：<code>GRP1</code> / <code>DB1</code>（主）+ <code>DB2</code>（备），OGUID <code>102417121</code></td></tr>
+<tr><td>机器</td><td><b>一台物理机，两个别名 IP 模拟两台主机</b></td></tr>
+</tbody></table></div>
+<p>回显里的 IP 已换成文档专用段 <code>192.0.2.x</code>，路径压成 <code>/dmdata/DAMENG</code>；<b>端口、错误码、耗时数字一字未改</b>。</p>
+<div class="tbl-wrap"><table><thead><tr><th>角色</th><th>实例名</th><th>IP</th><th>实例端口</th><th>MAL 端口</th><th>守护端口</th></tr></thead><tbody>
+<tr><td>主库</td><td><code>DB1</code></td><td>192.0.2.11</td><td>5236</td><td>5701</td><td>5721</td></tr>
+<tr><td>备库</td><td><code>DB2</code></td><td>192.0.2.12</td><td>5237</td><td>5702</td><td>5722</td></tr>
+</tbody></table></div>
+<hr>
+
+<h2>二、判据一：CLUSTER_TYPE 是四位，不是一位</h2>
+<p>先看最容易被读错的那个字段。查询：</p>
+<pre class="code"><code class="lang-sql">SELECT CLUSTER_TYPE FROM V$LICENSE;</code></pre>
+<p>这台机器返回：</p>
+<pre class="code"><code>CLUSTER_TYPE
+------------
+1111</code></pre>
+<p><code>1111</code> 不是"第 1111 种集群"，是<b>四位开关</b>。官方对它的定义是：格式为字符串 <code>XXXX</code>，每一位 <code>0</code> 表示禁止、<code>1</code> 表示授权，<b>第 1 位数据守护、第 2 位 MPP、第 3 位读写分离、第 4 位 DSC</b>。</p>
+<div class="tbl-wrap"><table><thead><tr><th>位置</th><th>代表</th><th>这台机器</th></tr></thead><tbody>
+<tr><td>第 1 位</td><td>数据守护（DW）</td><td><code>1</code> 授权</td></tr>
+<tr><td>第 2 位</td><td>MPP</td><td><code>1</code> 授权</td></tr>
+<tr><td>第 3 位</td><td><b>读写分离（RWC）</b></td><td><code>1</code> 授权</td></tr>
+<tr><td>第 4 位</td><td>DSC</td><td><code>1</code> 授权</td></tr>
+</tbody></table></div>
+<p>四位全 <code>1</code>，就是<b>四种集群全授权</b>。所以这条查询在这台机器上的意义是——"什么都能搭"，反过来说，<b>它一个字都没告诉你现在搭的是哪种</b>。</p>
+<p>把用户那条 SQL 里的 <code>CLUSTER_TYPE</code> 换成一个能读的版本：</p>
+<pre class="code"><code class="lang-sql">SELECT SERIES_NO AS 序列号,
+       EXPIRED_DATE AS 过期时间,
+       AUTHORIZED_CUSTOMER AS 授权用户,
+       PROJECT_NAME AS 项目名称,
+       CLUSTER_TYPE AS 集群类型原始值,
+       DECODE(CLUSTER_TYPE,
+              '0000','无',
+              '0001','DSC',
+              '0010','读写分离',
+              '0011','读写分离、DSC',
+              '0100','MPP',
+              '0101','MPP、DSC',
+              '0110','MPP、读写分离',
+              '0111','MPP、读写分离、DSC',
+              '1000','数据守护',
+              '1001','数据守护、DSC',
+              '1010','数据守护、读写分离',
+              '1011','数据守护、读写分离、DSC',
+              '1100','数据守护、MPP',
+              '1101','数据守护、MPP、DSC',
+              '1110','数据守护、MPP、读写分离',
+              '1111','数据守护、MPP、读写分离、DSC',
+              '未识别') AS 授权集群,
+       DECODE(SERVER_TYPE, 1,'正式版', 2,'测试版', 3,'试用版', '其他') AS 授权类型,
+       DECODE(SERVER_SERIES,
+              'P','个人版','S','标准版','E','企业版',
+              'A','安全版','T','可信版','X','定制版',
+              'D','开发版','其他') AS 产品系列
+  FROM V$LICENSE;</code></pre>
+<p>实测输出（竖线是我加的分隔，原表是横向排列）：</p>
+<pre class="code"><code>序列号      | 2027-08-03 | DEVELOP USER | (空) | 1111 | 数据守护、MPP、读写分离、DSC | 试用版 | 开发版</code></pre>
+<blockquote><p>⚠️ 两处照抄会出错的地方。<b>一是 <code>SERVER_SERIES</code> 的 <code>D</code></b>：网上流传的 <code>DECODE</code> 大多只写到 <code>P/S/E/A/T/X</code>，而试用包返回的是 <code>D</code>（开发版），照抄就翻译成"其他"，看着像没授权。<b>二是别把这个字段和 <code>SERVER_SERIES</code> 搞混</b>——前者是"哪种集群"，后者是"哪个版本"，两个字段都能 <code>DECODE</code>，写串了很难自查。</p></blockquote>
+<p>那这条判据到底怎么用？<b>只用它的 0</b>：</p>
+<pre class="code"><code class="lang-sql">-- 第 3 位为 0 就是"这套库不可能跑读写分离"，不用再往下查了
+SELECT SUBSTR(CLUSTER_TYPE, 3, 1) AS 读写分离授权 FROM V$LICENSE;</code></pre>
+<p>返回 <code>0</code>，收工；返回 <code>1</code>，继续往下看。<b>这一条只能否决，不能确认。</b></p>
+<hr>
+
+<h2>三、判据二：ARCH_WAIT_APPLY 说的是"一致性"，不是"集群类型"</h2>
+<p>这是被引用最多的一条，也是我实测下来问题最大的一条。先看它长什么样：</p>
+<pre class="code"><code class="lang-sql">SELECT ARCH_NAME, ARCH_TYPE, ARCH_DEST, ARCH_IS_VALID, ARCH_WAIT_APPLY
+  FROM V$DM_ARCH_INI;</code></pre>
+<p>普通主备（实时归档 + 高性能模式）下的输出：</p>
+<pre class="code"><code>LINEID  ARCH_NAME         ARCH_TYPE  ARCH_DEST  ARCH_IS_VALID  ARCH_WAIT_APPLY
+------  ----------------  ---------  ---------  -------------  ---------------
+1       ARCHIVE_LOCAL1    LOCAL      /dmdata/arch_DB1  Y          NULL
+2       ARCHIVE_REALTIME  REALTIME   DB2        Y              0</code></pre>
+<p>注意这一行：<code>ARCH_WAIT_APPLY = 0</code>，<code>ARCH_TYPE = REALTIME</code>。这是典型的普通主备——实时归档、不等待重演、主库收日志就返回。</p>
+<p>现在只改一个参数：<code>dmarch.ini</code> 里把 <code>ARCH_WAIT_APPLY</code> 从 <code>0</code> 改成 <code>1</code>，重启集群，其它一个字不动。</p>
+<pre class="code"><code>[ARCHIVE_REALTIME]
+ARCH_TYPE        = REALTIME
+ARCH_DEST        = DB2
+ARCH_WAIT_APPLY  = 1</code></pre>
+<p>重启后再查：</p>
+<pre class="code"><code>LINEID  ARCH_NAME         ARCH_TYPE  ARCH_DEST  ARCH_IS_VALID  ARCH_WAIT_APPLY
+------  ----------------  ---------  ---------  -------------  ---------------
+2       ARCHIVE_REALTIME  REALTIME   DB2        Y              1</code></pre>
+<p>关键在这里——再看两边的角色：</p>
+<pre class="code"><code>DB1: 1          OPEN    PRIMARY
+DB2: 1          OPEN    STANDBY</code></pre>
+<p><b>还是 <code>PRIMARY</code> / <code>STANDBY</code>。</b><code>ARCH_WAIT_APPLY=1</code> 只是让主库等备库把日志重演完再返回，它没有把集群"变成"读写分离，也不会改变任何角色。<b>普通主备完全可以开强一致</b>——事实上很多要求 RPO=0 的主备就是这么配的。</p>
+<p>所以"<code>ARCH_WAIT_APPLY=1</code> 就是读写分离"这个说法，是把<b>一致性策略</b>当成了<b>集群形态</b>。这两件事在达梦里是分开的。</p>
+<h3>它换来了什么，代价多大</h3>
+<p>既然它不改形态，那它改的是什么？在同一套库上跑 100 条 <code>insert</code> + 一次 <code>commit</code>，两种模式各测一次：</p>
+<div class="tbl-wrap"><table><thead><tr><th>配置</th><th>100 条 insert 总耗时</th><th>主库行为</th></tr></thead><tbody>
+<tr><td><code>ARCH_WAIT_APPLY = 1</code></td><td><b>39.758 ms</b></td><td>等备库重演完才返回</td></tr>
+<tr><td><code>ARCH_WAIT_APPLY = 0</code></td><td><b>3.480 ms</b></td><td>备库收日志即返回，不等重演</td></tr>
+</tbody></table></div>
+<p>约 <b>11 倍</b>。这个倍数在你那儿一定不一样（同机双实例、小事务、VM 磁盘，全都会放大或缩小差距），但量级方向是确定的：<b>强一致是用写延迟换读一致性</b>。</p>
+<blockquote><p>💡 这也解释了为什么读写分离"推荐"开 <code>=1</code> 却不是"必须"：备库要对外提供读服务，读到的数据不能比主库落后太多，否则业务会看到"刚存进去的查不到"。但开不开是<b>业务对一致性容忍度</b>的决定，不是部署形态的规定动作。</p></blockquote>
+<hr>
+
+<h2>四、真正的形态线索：ARCH_TYPE 是 REALTIME 还是 TIMELY</h2>
+<p>那到底看什么？看归档类型。达梦这两种集群的默认配置是不一样的：</p>
+<div class="tbl-wrap"><table><thead><tr><th></th><th>普通数据守护（主备）</th><th>读写分离集群</th></tr></thead><tbody>
+<tr><td>归档类型</td><td><code>REALTIME</code>（实时归档）</td><td><code>TIMELY</code>（即时归档）</td></tr>
+<tr><td>发送时机</td><td>主库 Redo 写联机日志<b>之前</b>发出</td><td>主库 Redo 写联机日志<b>之后</b>发出</td></tr>
+<tr><td>一致性默认</td><td><code>ARCH_WAIT_APPLY=0</code>（高性能）</td><td><code>ARCH_WAIT_APPLY=1</code>（事务一致）</td></tr>
+<tr><td>备库职责</td><td>数据保护、故障切换</td><td>数据保护 + 对外提供只读</td></tr>
+</tbody></table></div>
+<p>把两侧 <code>dmarch.ini</code> 的归档段改成即时归档：</p>
+<pre class="code"><code>[ARCHIVE_TIMELY]
+ARCH_TYPE        = TIMELY
+ARCH_DEST        = DB2
+ARCH_WAIT_APPLY  = 1</code></pre>
+<p>重启后查询，同一张视图，输出变了：</p>
+<pre class="code"><code>LINEID  ARCH_NAME       ARCH_TYPE  ARCH_DEST  ARCH_IS_VALID  ARCH_WAIT_APPLY
+------  --------------  ---------  ---------  -------------  ---------------
+2       ARCHIVE_TIMELY  TIMELY     DB2        Y              1</code></pre>
+<p><code>ARCH_NAME</code> 也跟着段名变了（我顺手把 <code>[ARCHIVE_REALTIME]</code> 改成了 <code>[ARCHIVE_TIMELY]</code>，段名是自定义的，但视图里会照抄）。同步验证：主库插一条，备库立刻能查到——链路是通的，不是配了个假的。</p>
+<p>监视器里也能看到同一个值。起确认监视器后 <code>show global info</code>，最后一列那个 <code>RTYPE</code>：</p>
+<pre class="code"><code>DW_IP        MAL_DW_PORT  INAME  ISTATUS  IMODE    RTYPE     RSTAT
+192.0.2.11   5721         DB1    OPEN     PRIMARY  TIMELY    VALID
+192.0.2.12   5722         DB2    OPEN     STANDBY  TIMELY    VALID</code></pre>
+<p>改回 <code>REALTIME</code> 时这一列显示 <code>REALTIME</code>。所以你手上如果只有监视器、没有数据库账号，<b>这条也能看</b>。</p>
+<h3>三组实验摆在一起</h3>
+<div class="tbl-wrap"><table><thead><tr><th>实验</th><th>ARCH_TYPE</th><th>WAIT_APPLY</th><th>角色</th><th>备库能查吗</th><th>像什么</th></tr></thead><tbody>
+<tr><td>A</td><td><code>REALTIME</code></td><td>0</td><td>PRIMARY / STANDBY</td><td>能</td><td>普通主备（默认）</td></tr>
+<tr><td>B</td><td><code>REALTIME</code></td><td><b>1</b></td><td>PRIMARY / STANDBY</td><td>能</td><td>普通主备（强一致）</td></tr>
+<tr><td>C</td><td><code>TIMELY</code></td><td>1</td><td>PRIMARY / STANDBY</td><td>能</td><td>读写分离（典型配置）</td></tr>
+</tbody></table></div>
+<p>三组的<b>角色完全一样</b>，<b>备库都能查</b>。<code>ARCH_TYPE</code> 和 <code>ARCH_WAIT_APPLY</code> 是两个独立旋钮——前者决定什么时候发日志，后者决定要不要等。<b>只有 <code>ARCH_TYPE=TIMELY</code> 才是"按读写分离那套在配"</b>。</p>
+<hr>
+
+<h2>五、两个流传很广、但实测是错的判据</h2>
+<h3>错误判据一：备库能查 = 读写分离</h3>
+<p>上面三组实验里，<b>备库全都能 select</b>，包括最普通的 A 组。备库在 <code>OPEN</code> 状态下就是可读的：</p>
+<pre class="code"><code class="lang-sql">-- 备库上执行
+SELECT count(*) FROM t_probe;
+-- 返回：102</code></pre>
+<p>但它只能读，不能写——写入会被明确拒绝：</p>
+<pre class="code"><code class="lang-sql">-- 备库上执行
+INSERT INTO t_probe VALUES(99,'from standby');
+-- [-710]:Error in line: 1
+-- Try to modify user database at standby mode.</code></pre>
+<p>所以"备库可读"只证明了一件事：<b>它现在是 OPEN 不是 MOUNT</b>。这跟是不是读写分离没有因果关系。</p>
+<h3>错误判据二：备库 MOUNT = 读写分离</h3>
+<p>方向反了。<code>MOUNT</code> 状态下连查询都做不了：</p>
+<pre class="code"><code class="lang-sql">-- 备库上执行（已置为 MOUNT）
+SELECT count(*) FROM t_probe;
+-- [-510]:Error in line: 1
+-- System in mount status.</code></pre>
+<p>备库要对外提供读，必须先把库打开；<b>停在 MOUNT 的备库，一定不是读写分离的读节点</b>。所以 <code>MOUNT</code> 是"排除法"里最好用的一条——一票否决，不用再猜。</p>
+<blockquote><p>⚠️ 顺带一个操作坑：<code>systemctl stop</code> 掉 <code>dmwatcher</code> 之后，它管理的实例<b>会被一起停掉</b>，不是只停守护进程。所以"停 watcher 改配置"这个动作，改完必须把实例重新拉起来。另外 watcher 在跑的时候改库状态会直接被拒：</p>
+<pre class="code"><code>alter database mount;
+[-720]:Error in line: 1
+Dmwatcher is active, or current configuration(ALTER_MODE_STATUS) not allowed to alter database.</code></pre>
+<p>改完 <code>ALTER_MODE_STATUS</code> 之后普通 <code>open</code> 还会要 <code>force</code>：</p>
+<pre class="code"><code>alter database open;
+[-516]:Error in line: 1
+None normal mode open force needed.</code></pre></blockquote>
+<hr>
+
+<h2>六、最后一条判据不在数据库里：客户端</h2>
+<p>上面全是服务端。但读写分离真正"生效"的地方，在客户端连接配置里。达梦是在驱动层按 SQL 语句类型分发的：读语句发备库、写语句发主库，靠 <code>dm_svc.conf</code> 里两个参数控制：</p>
+<pre class="code"><code>GRP1=(192.0.2.11:5236,192.0.2.12:5237)
+GRP1_RW_SEPARATE=1     # 1 启用读写分离，0 不启用
+GRP1_RW_PERCENT=0      # 0~100，读请求发到主库的百分比</code></pre>
+<p><code>RW_PERCENT=0</code> 的意思是"读请求 100% 发备库"。我按这个配好，用 <code>disql</code> 连服务名执行：</p>
+<pre class="code"><code class="lang-sql">-- 通过服务名 GRP1 连接后执行
+SELECT MODE$ FROM V$INSTANCE;</code></pre>
+<p>返回：</p>
+<pre class="code"><code>PRIMARY</code></pre>
+<p><b>还是主库。</b>说明 <code>disql</code> 这个命令行工具不走读写分离分发——官方口径也是"通过 JDBC/DPI 等数据库接口自动完成读写语句分发"。所以：</p>
+<div class="tbl-wrap"><table><thead><tr><th>你手上有什么</th><th>能不能确认读写分离</th></tr></thead><tbody>
+<tr><td>只有 <code>disql</code></td><td>不能。<code>disql</code> 不管怎么连都落到主库，看不出分发</td></tr>
+<tr><td>JDBC 应用 + <code>dm_svc.conf</code></td><td>能。<code>RW_SEPARATE=1</code> 且确实在读备库</td></tr>
+<tr><td>能上服务器</td><td>能。直接看应用侧的 <code>dm_svc.conf</code> 或连接串</td></tr>
+</tbody></table></div>
+<p>反过来说：<b>如果服务端配成 <code>TIMELY</code> + <code>WAIT_APPLY=1</code>，但客户端 <code>RW_SEPARATE</code> 没开，那这套集群实际上只做了"一主一备 + 备库可读"，读写并没有分离</b>——应用照样把所有请求打到主库。这是最容易被交接文档写错的一种状态。</p>
+<hr>
+
+<h2>七、按顺序查，三步定性</h2>
+<pre class="code"><code>第一步  看授权位：SUBSTR(CLUSTER_TYPE,3,1)
+          = 0  →  不是读写分离，收工
+          = 1  →  继续
+
+第二步  看形态：V$DM_ARCH_INI 的 ARCH_TYPE
+          = TIMELY    →  按读写分离在配（强线索）
+          = REALTIME  →  按普通主备在配（强线索）
+          = 0 行      →  单机，ARCH_INI 多半是 0
+
+第三步  看备库：V$INSTANCE 的 MODE$（或 monitor 的 ISTATUS）
+          = MOUNT  →  一定不是读写分离（一票否决）
+          = OPEN   →  只说明可读，还要看客户端
+
+第四步（只有能上服务器才能做）
+        看应用侧 dm_svc.conf：RW_SEPARATE 是不是 1
+          是  →  真·读写分离
+          否  →  只是"配成了读写分离的样子"，读写没分离</code></pre>
+<p>一张表收尾：</p>
+<div class="tbl-wrap"><table><thead><tr><th>证据组合</th><th>结论</th></tr></thead><tbody>
+<tr><td><code>ARCH_INI=0</code>，<code>V$DM_ARCH_INI</code> 0 行</td><td>单机，不是集群</td></tr>
+<tr><td><code>ARCH_TYPE=REALTIME</code>，备库 MOUNT</td><td>普通主备（经典形态）</td></tr>
+<tr><td><code>ARCH_TYPE=REALTIME</code>，备库 OPEN</td><td>普通主备，备库开了只读；<b>不是</b>读写分离</td></tr>
+<tr><td><code>ARCH_TYPE=TIMELY</code>，<code>WAIT_APPLY=1</code>，<code>RW_SEPARATE=1</code></td><td>读写分离，四要素齐了</td></tr>
+<tr><td><code>ARCH_TYPE=TIMELY</code>，但 <code>RW_SEPARATE</code> 没开</td><td>按读写分离配的，但读写没真分离</td></tr>
+</tbody></table></div>
+<p>这三组配置我在同一套库上改过三遍，角色从头到尾没变过。<b>达梦不会因为你开了强一致就"自动变成"读写分离，也不会因为你改成即时归档就把备库变成只读节点</b>——它只是把"什么时候发日志"和"要不要等重演"这两个旋钮交给你，形态是靠配置组合出来的，不是靠一个开关切过去的。</p>
+<hr>
+
+<h2>八、FAQ</h2>
+
+<h3>Q：为什么我这台 <code>CLUSTER_TYPE</code> 是 <code>1111</code>，别人的是 <code>0010</code>？</h3>
+<p><code>1111</code> 是四种集群全授权（数据守护、MPP、读写分离、DSC），试用版和开发版常见；<code>0010</code> 是只授权读写分离。<b>这个值由 license 决定，不随你搭什么变</b>——同一台机器上搭单机、搭主备、搭读写分离，它都是 <code>1111</code>。所以它只能回答"这台机器允许搭什么"。换 key 后想让新授权立即生效，可以执行 <code>SP_LOAD_LIC_INFO();</code>，不必重启实例。</p>
+
+<h3>Q：<code>V$DM_ARCH_INI</code> 查出来 0 行，是没权限吗？</h3>
+<p>不是。0 行基本等于<b>没开归档配置</b>。先查开关：</p>
+<pre class="code"><code class="lang-sql">SELECT PARA_NAME, PARA_VALUE FROM V$DM_INI WHERE PARA_NAME IN ('ARCH_INI','MAL_INI');</code></pre>
+<p>单机实测是 <code>ARCH_INI=0</code>、<code>MAL_INI=0</code>，此时 <code>V$DM_ARCH_INI</code> 就是 0 行。<code>ARCH_INI=1</code> 才会有 <code>dmarch.ini</code> 里的归档段。</p>
+
+<h3>Q：<code>ARCH_WAIT_APPLY</code> 到底是 0 还是 1，怎么选？</h3>
+<p>看业务能忍多少延迟，不看集群叫什么。<code>=1</code>（事务一致）：主库等备库重演完才返回，备库读到的数据不会落后，代价是写延迟——我这台机器上 100 条 insert 从 <code>3.480 ms</code> 涨到 <code>39.758 ms</code>。<code>=0</code>（高性能）：主库收日志即返回，延迟低，但备库可能落后几毫秒到几秒。<b>备库要对外提供读、且业务对"写完立刻读"敏感，才需要 1</b>；纯容灾的主备，0 更划算。</p>
+
+<h3>Q：改 <code>ARCH_WAIT_APPLY</code> 要重启吗？</h3>
+<p>要。它是 <code>dmarch.ini</code> 里的参数，改完必须重启实例才生效——而且<b>主备两侧都要改</b>，只改一边会出现一边等一边不等。改之前先停 <code>dmwatcher</code>，不然改完它按旧配置拉实例，你会以为没生效。</p>
+
+<h3>Q：<code>RTYPE</code> 在监视器里显示 <code>TIMELY</code>，但数据库里 <code>ARCH_WAIT_APPLY</code> 是 0，冲突吗？</h3>
+<p>不冲突。这是两个独立字段：<code>RTYPE</code> 对应 <code>ARCH_TYPE</code>（REALTIME / TIMELY），<code>ARCH_WAIT_APPLY</code> 是另一个旋钮。读写分离"通常"是 <code>TIMELY</code> + <code>=1</code> 一起配，但技术上 <code>TIMELY</code> + <code>=0</code> 也能跑——只是备库读到的数据可能落后，读服务就没那么可信了。</p>
+
+<h3>Q：备库能 select，为什么还说不是读写分离？</h3>
+<p>因为<b>可读是"库被打开了"，不是"读被分发过来了"</b>。备库 <code>OPEN</code> 后本来就允许只读查询，普通主备也一样（实测三组配置都能查）。差别在于：读写分离是<b>驱动层主动把读语句路由到备库</b>，普通主备是<b>你自己手动连到备库去读</b>。前者是架构，后者是手工操作。</p>
+
+<h3>Q：这个判断在 DM7 上通用吗？</h3>
+<p><code>V$LICENSE.CLUSTER_TYPE</code> 的四位定义在 DM8 是稳定的；<code>V$DM_ARCH_INI</code> 的列名各版本略有增减（这个版本有 <code>ARCH_STANDBY_APPLY</code>、<code>ARCH_DEST_IP</code> 等列）。<b>换版本前先 <code>desc V$DM_ARCH_INI</code> 看一眼列名，别照抄字段。</b>本文实测版本：<code>03134284172-20260803-340005-20093 Pack65</code>。</p>
+<hr>
+
+<h2>九、一句实话</h2>
+<p>开头那两条 SQL 之所以被到处传，是因为它们<b>好查</b>，不是因为它们<b>准</b>。<code>CLUSTER_TYPE</code> 查的是 license，<code>ARCH_WAIT_APPLY</code> 查的是一致性策略，两个都不是"你现在是什么集群"。</p>
+<p>真正能定性的顺序是：<b>先排除（授权位、MOUNT）、再看形态（<code>ARCH_TYPE</code>）、最后看客户端（<code>RW_SEPARATE</code>）</b>。少了最后一步，你只能说"它配得像读写分离"，不能说"它是读写分离"。</p>
+<p>如果这套库是你自己搭的，顺手把这三项写进交接文档，比写"读写分离集群"五个字管用得多——下一个接手的人不用再猜一遍。</p>
+  </div>
+  <section class="contact" hidden>
+  <details class="contact-fold">
+      <summary>要我微信？点开看二维码（不点也行）</summary>
+      <div class="contact-qr">
+        <img src="../assets/wechat-qr.png" alt="微信二维码" width="120" height="120" loading="lazy">
+        <span>扫了备注「达梦」<br>不备注我也加</span>
+      </div>
+    </details>
+  <div class="contact-body">
+    <h3>卡在某一步了？</h3>
+    <p>把<b>卡在第几步</b>、报错原文、版本号发我 —— 这三样就够判断了，不用发 <code>dm.ini</code> 或任何配置文件。</p>
+    <p class="contact-mail">邮件：<a href="mailto:jiang-chuang@qq.com">jiang-chuang@qq.com</a></p>
+    <p class="contact-fine">现象和这几步都对不上？说明可能是版本或环境差异，把已经试过的命令和结果说一下，我能判断是文档该补，还是得单独看。<br>想让答案别人也能查到？在 <a href="https://gitee.com/jiangchuang/blog/issues" target="_blank" rel="noopener">Gitee 仓库</a> 提 issue，回复公开可查。</p>
+  </div>
+</section>
+  <div class="art-foot">
+    <a href="../index.html">← 返回目录</a>
+    <span></span>
+  </div>
+</main>
+<footer>
+  <div class="wrap foot">
+    <p class="quote">纸上得来终觉浅，绝知此事要躬行。</p>
+    <p>达梦手记</p>
+    <p>联系：<a href="mailto:jiang-chuang@qq.com">jiang-chuang@qq.com</a></p>
+    <p><a href="../about.html">本站说明</a> · <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener">渝ICP备2026027352号-1</a> · <a href="https://beian.mps.gov.cn/#/query/webSearch?code=50010602505382" target="_blank" rel="noopener noreferrer"><img src="../assets/img/gongan-beian.png" alt="" style="height:16px;vertical-align:-3px;margin-right:4px">渝公网安备50010602505382号</a></p>
+  </div>
+</footer>
+</body>
+</html>
