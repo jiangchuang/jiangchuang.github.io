@@ -21,7 +21,7 @@
    "c": "日常运维",
    "d": "2026-11-20",
    "u": "posts/dm-audit-quickstart.html",
-   "x": "达梦 DM8 开启审计的最小可用集：SP_SET_ENABLE_AUDIT(1) 加 CONNECT、TABLE、DELETE TABLE、UPDATE TABLE、SELECT TABLE 五条规则（另需补 INSERT TABLE），粘贴即用，附 V$AUDITRECORDS 记录样例。重点写清五处配了却查不到的原因：素材缺 INSERT TABLE、count(*) 聚合不留痕、一条 update 多记一条 SELECT、删用户记成 EXECUTE、SYSDBA 查记录报 -5504、配规则报 -5578（必须用审计员）。另含口令相关实测：SYSDBA 口令不可能等于用户名（-2160）、审计员口令常被设成和管理员一样（SYSDBA 改报 -5549）、忘记口令时 disql /@ip:port AS SYSDBA 免密进库，以及给 dmdba 加 dmauditor 组后 AS SYSAUDITOR 免密、经 OS 认证三步重置审计员口令（含 -2512 组映射、-5533 只能删自己建的账户）、VSYSAUDITRULES 为空时怎么判断规则在不在、-5302/-5301/-5313/-6860 报错原文、审计文件 100MB 预分配与留存参数建议。"
+   "x": "达梦 DM8 开启审计的最小可用集：SP_SET_ENABLE_AUDIT(1) 加 CONNECT、TABLE、DELETE TABLE、UPDATE TABLE、SELECT TABLE 五条规则（另需补 INSERT TABLE），粘贴即用，附 V$AUDITRECORDS 记录样例。实测审计开销：总开关几乎免费，每命中一条规则单次查询多约 0.013 ms，SELECT TABLE 全库开让点查从 0.020 ms 涨到 0.033 ms（+60%），AUDIT_FLUSH_LEVEL 改成按语句刷盘量不出差别；并给出按需取舍（登录与 DDL 必开、DML 按合规开、查询只对敏感表开对象级）与 SP_AUDIT_OBJECT 五参数实测对照。重点写清五处配了却查不到的原因：素材缺 INSERT TABLE、count(*) 聚合不留痕、一条 update 多记一条 SELECT、删用户记成 EXECUTE、SYSDBA 查记录报 -5504、配规则报 -5578（必须用审计员）。另含口令相关实测：SYSDBA 口令不可能等于用户名（-2160）、审计员口令常被设成和管理员一样（SYSDBA 改报 -5549）、忘记口令时 disql /@ip:port AS SYSDBA 免密进库，以及给 dmdba 加 dmauditor 组后 AS SYSAUDITOR 免密、经 OS 认证三步重置审计员口令（含 -2512 组映射、-5533 只能删自己建的账户）、用 SYSAUDITOR.SYSAUDIT 查当前规则（VSYSAUDITRULES 是空的）、WHENEVER 参数实测 FAIL 不记失败查询、-5302/-5301/-5313/-6860 报错原文、审计文件 100MB 预分配与留存参数建议。"
   },
   {
    "t": "达梦开通信加密，不用配证书：改一个参数，重启，验证",

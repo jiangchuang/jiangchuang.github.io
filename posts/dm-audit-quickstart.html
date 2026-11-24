@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>达梦审计怎么开：5 条命令能抄，先知道它记不到什么 · 达梦手记</title>
-<meta name="description" content="达梦 DM8 开启审计的最小可用集：SP_SET_ENABLE_AUDIT 加 5 类 SP_AUDIT_STMT，粘贴即用。附 V$AUDITRECORDS 实测记录样例、审计员口令为什么常和管理员一样、五处「配了却查不到」的真实原因（缺 INSERT TABLE、count(*) 不留痕、update 多记一条 SELECT、SYSDBA 查记录报 -5504）。另含忘记口令的完整救急实测：SYSDBA 口令不可能等于用户名（-2160）、审计员加 dmauditor 组后 disql /@ip:port AS SYSAUDITOR 免密、经 OS 认证三步重置审计员口令，以及 -2512 组映射与 -5533 删除边界。">
+<meta name="description" content="达梦 DM8 开启审计的最小可用集：SP_SET_ENABLE_AUDIT 加 5 类 SP_AUDIT_STMT，粘贴即用。附 V$AUDITRECORDS 实测记录样例、审计员口令为什么常和管理员一样、五处「配了却查不到」的真实原因（缺 INSERT TABLE、count(*) 不留痕、update 多记一条 SELECT、SYSDBA 查记录报 -5504）。另含审计性能实测（每条被审计查询多约 0.013 ms、SELECT TABLE 全库开让点查慢 60%）与按需取舍建议、对象级审计只盯敏感表、SYSAUDIT 规则表查询、FAIL 时机实测不记失败查询，以及忘记口令的完整救急实测：SYSDBA 口令不可能等于用户名（-2160）、审计员加 dmauditor 组后 disql /@ip:port AS SYSAUDITOR 免密、经 OS 认证三步重置审计员口令，以及 -2512 组映射与 -5533 删除边界。">
 <link rel="stylesheet" href="../assets/site.css">
 <script>
 (function(){
@@ -100,7 +100,8 @@ SP_AUDIT_STMT('SELECT TABLE', 'NULL', 'ALL');</code></pre>
 <pre class="code"><code class="lang-sql">select username, operation, objname, succ_flag, sql_text, optime
   from sysauditor.v$auditrecords
  order by optime desc;</code></pre>
-<p><strong>但这 5 条没有覆盖插入。</strong>要连 <code>insert</code> 一起记，得自己补一条 <code>SP_AUDIT_STMT('INSERT TABLE', 'NULL', 'ALL');</code>。为什么它值得单拎出来说，见「它记不到什么」。</p></blockquote>
+<p><strong>但这 5 条没有覆盖插入。</strong>要连 <code>insert</code> 一起记，得自己补一条 <code>SP_AUDIT_STMT('INSERT TABLE', 'NULL', 'ALL');</code>。为什么它值得单拎出来说，见「它记不到什么」。</p>
+<p><strong>还有一条先说在前面：<code>SELECT TABLE</code> 是全库审计，每次查询都要多写一条记录，实测单次开销约多 0.013 ms。</strong>查询量大的库，别照抄到最后一条就收工，先看「开得越宽，每条语句都要付一次钱」那节再决定。</p></blockquote>
 
 <h3>配完这半分钟，别省</h3>
 <p>返回 <code>executed successfully</code> 不等于能查到东西。立刻验两句，卡住的人九成在这两句上：</p>
@@ -307,8 +308,23 @@ select count(*) as c from SYSDBA.T_AUDIT_PROBE2;</code></pre>
 
 <hr>
 <h2>怎么确认规则真的在</h2>
-<p>我试过最自然的那个办法：<code>select * from sysauditor.vsysauditrules;</code>——<strong>0 行</strong>。规则配上去了，这个视图照样是空的。拿它当判据会得出完全相反的结论。</p>
-<p>可靠的判据是把同一条规则再配一次，看返回什么：</p>
+<p>先说一个坑：<code>select * from sysauditor.vsysauditrules;</code>——<strong>0 行</strong>。规则明明配着，这个视图照样是空的，拿它当判据会得出完全相反的结论。</p>
+<p>能查到规则的是另一张表，<code>SYSAUDITOR.SYSAUDIT</code>。它存的是编码，得靠三个函数翻译：</p>
+<pre class="code"><code class="lang-sql">select SF_GET_AUDIT_LEVELNAME(LEVEL) as 级别,
+       SF_GET_USERNAME_BY_ID(UID) as 用户名,
+       SF_GET_AUDIT_TYPENAME(TYPE) as 类型,
+       SF_GET_AUDIT_WHENEVERNAME("WHENEVER") as 时机
+  from SYSAUDITOR.SYSAUDIT;</code></pre>
+<p>实测输出（配了上面 5 条再加 <code>SELECT TABLE</code> 之后）：</p>
+<pre class="code"><code class="lang-text">级别  用户名  类型          时机
+STMT  NULL    CONNECT       ALL
+STMT  NULL    DELETE TABLE  ALL
+STMT  NULL    UPDATE TABLE  ALL
+STMT  NULL    INSERT TABLE  ALL
+STMT  NULL    TABLE         ALL
+STMT  NULL    SELECT TABLE  ALL</code></pre>
+<p><code>WHENEVER</code> 是关键字，<strong>必须带双引号</strong>，写成小写不加引号会直接报错。第二列显示 <code>NULL</code>，意思是「不限定用户」——这正是我们配的效果。</p>
+<p>另一个判据是把同一条规则再配一次，看返回什么：</p>
 <pre class="code"><code class="lang-text">-- 已经配过
 SQL&gt; SP_AUDIT_STMT('TABLE', 'NULL', 'ALL');
 [-5302]:Has defined this audit type.
@@ -324,6 +340,51 @@ DMSQL executed successfully</code></pre>
 <li><strong>重启服务，开关和规则都还在。</strong>断电重启前后查 <code>ENABLE_AUDIT</code>，值都是 1；反过来先设 0 再重启，值就是 0 —— 说明这个开关是持久化的。但 <code>dm.ini</code> 里<strong>并没有</strong> <code>ENABLE_AUDIT</code> 这一项（文件修改时间也没变），也就是说它不靠配置文件记。这一点在克隆库、换机器、重建实例时值得留意：别以为拷一份 <code>dm.ini</code> 就把审计配置带走了。</li>
 </ul>
 
+<hr>
+<h2>开得越宽，每条语句都要付一次钱</h2>
+<p>审计不是「开完就躺在那儿」的功能。它挂在 SQL 执行的路上，<strong>每命中一条规则，就要多生成一条记录</strong>——格式化、写缓冲、落盘都要花时间。所以真问题不是「要不要开」，是「开哪几条」。</p>
+<p>我在同一台实例上量了一遍：一张一千行的表，匿名块里循环两万次主键点查，每档跑三轮，用 <code>dbms_utility.get_time</code> 卡首尾。这个函数返回的是百分之一秒，我用 <code>sleep 3</code> 校准过，差值 305。</p>
+<div class="tbl-wrap"><table><thead><tr><th>配置</th><th>两万次点查耗时（三轮，单位 0.01 秒）</th><th>折合单次</th></tr></thead><tbody>
+<tr><td>审计关闭</td><td>39 / 40 / 42</td><td>0.020 ms</td></tr>
+<tr><td>审计开，但没配 <code>SELECT TABLE</code></td><td>41 / 42 / 42</td><td>0.021 ms</td></tr>
+<tr><td>审计开 + <code>SELECT TABLE</code> 语句级规则</td><td>64 / 65 / 67</td><td>0.033 ms</td></tr>
+<tr><td>同上，<code>AUDIT_FLUSH_LEVEL</code> 由 1 改成 0</td><td>63 / 63 / 64</td><td>0.032 ms</td></tr>
+</tbody></table></div>
+<p>四行数据，三个结论：</p>
+<ul>
+<li><b>总开关本身几乎不要钱。</b>关着和开着但不配规则，差一到两个百分之一秒，在两万次的量级上就是噪声。</li>
+<li><b>钱花在「命中规则的那条语句」上。</b>多出约 <code>0.013 ms</code>。对一条本身只要 0.02 ms 的点查，那是 <b>+60%</b>；换成一条本身要 10 ms 的复杂查询，连 0.2% 都不到。</li>
+<li><b>调刷盘级别省不出来。</b><code>AUDIT_FLUSH_LEVEL</code> 从 1（按事务）改成 0（按语句），实测 0.032 对 0.033，量不出差别。别在这上面做优化，也别信「改成异步就不影响性能」这种话。</li>
+</ul>
+<p>按量更直观：单条多 0.013 ms，每秒两万次查询，就是每秒多花 0.26 秒 CPU。跑到这个量级的系统，这一条规则能把 CPU 直接顶到天花板；反过来，一天几百次查询的业务库，这点开销随便一条没走索引的 SQL 都比它显眼。</p>
+
+<h3>那到底配哪几条</h3>
+<p>按「收益 ÷ 开销」排，我的建议可以直接照抄：</p>
+<div class="tbl-wrap"><table><thead><tr><th>类型</th><th>建议</th><th>理由</th></tr></thead><tbody>
+<tr><td><code>CONNECT</code></td><td>必开</td><td>一条连接一条记录，量最小。「谁、什么时间、从哪台机器登进来」是出事时第一个要查的</td></tr>
+<tr><td><code>TABLE</code>、<code>USER</code></td><td>必开</td><td>建表改表、建户删户，低频高危。跑一年也攒不下多少条</td></tr>
+<tr><td><code>INSERT</code> / <code>UPDATE</code> / <code>DELETE TABLE</code></td><td>按合规要求开</td><td>开销跟 DML 语句数成正比，OLTP 库里这是大头。要满足「重要数据变更可追溯」就开，同时把 <code>AUDIT_SPACE_LIMIT</code> 配上</td></tr>
+<tr><td><code>SELECT TABLE</code></td><td>默认别全库开</td><td>高频系统里查询占比通常九成以上，全库开等于给每条 SQL 加一笔固定成本。要开就只盯敏感表，见下</td></tr>
+</tbody></table></div>
+<p><strong>能省的是「范围」，不是「用户」。</strong>这句划重点：把 <code>SELECT TABLE</code> 从全库收窄，正确做法是改成对象级、只覆盖敏感表；<strong>不要</strong>把第二个参数从 <code>'NULL'</code> 改成几个账号——8.1.4.3 a) 要求覆盖每个用户，缩用户范围等于把合规项做丢了，测评一查一个准。</p>
+<p>对象级只盯一张表，语法是<b>五个参数</b>。我第一次按四个参数写，报的是：</p>
+<pre class="code"><code class="lang-text">SQL&gt; SP_AUDIT_OBJECT('SELECT', 'SYSDBA', 'T_AUDIT_BENCH2', 'ALL');
+[-2207]:Error in line: 2
+Member access [SP_AUDIT_OBJECT] unresolved.</code></pre>
+<p>正确写法（类型、用户名、模式名、表名、时机）：</p>
+<pre class="code"><code class="lang-sql">SP_AUDIT_OBJECT('SELECT', 'NULL', 'SYSDBA', 'T_SENSITIVE', 'ALL');</code></pre>
+<p>效果我对照验过。同一次会话里先后查两张表，一张配了规则、一张没配，结果：</p>
+<div class="tbl-wrap"><table><thead><tr><th>查询</th><th>是否配了对象级规则</th><th>审计记录</th></tr></thead><tbody>
+<tr><td><code>select v from SYSDBA.T_AUDIT_BENCH2 where id = 1;</code></td><td>配了</td><td>查了 2 次，留 2 条 <code>SELECT</code></td></tr>
+<tr><td><code>select v from SYSDBA.T_AUDIT_OTHER where id = 1;</code></td><td>没配</td><td>查了 2 次，<b>0 条</b>（表上只有建表时的 <code>INSERT</code>，来自语句级规则）</td></tr>
+</tbody></table></div>
+<p>同一次会话、同样的查法，只差一个规则。这就是「按需」能做到的粒度——量大的表不碰，敏感表一条不漏。</p>
+
+<h3>别把「只记失败」当成省开销的办法</h3>
+<p>有人会想：那我只记失败的查询，量不就下来了？参数确实有这个选项，第三个参数 <code>WHENEVER</code> 可以取 <code>ALL</code>、<code>SUCCESSFUL</code>、<code>FAIL</code>。但实测靠不住。</p>
+<p>配成 <code>SP_AUDIT_STMT('SELECT TABLE', 'NULL', 'FAIL')</code>，规则表里能查到它（<code>SELECT TABLE / FAIL</code>），然后我跑了三种失败：查不存在的表（<code>[-2106]</code>）、查不存在的列（<code>[-2111]</code>）、拿无权限的账号查别人的表（<code>[-5504]</code>）——<strong><code>V$AUDITRECORDS</code> 里一条都没有</strong>，等了十几秒再查还是没有，成功的那些当然也没记。也就是说这条规则实际上什么都没落下来。</p>
+<p>所以「谁试图查不该查的数据、被拒了」这种诉求，语句级审计给不了。要留痕就用 <code>'ALL'</code>，事后按 <code>SUCC_FLAG</code> 列筛，别指望配 <code>'FAIL'</code> 省量。（这台实例只测了 <code>SELECT TABLE</code>，其他类型没有复跑。）</p>
+
 <h2>会占多少磁盘，能留多久</h2>
 <p>审计文件在实例目录下的 <code>audit/</code> 里，名字形如 <code>AUDIT_DMSERVER_&lt;哈希&gt;_2026-11-20-22-16-48.log</code>。注意它跟 SQL 日志不在一个地方（SQL 日志在 <code>dmdbms/log</code>），别翻错目录。</p>
 <p>实测一件反直觉的事：<strong>文件是预分配 100MB 的</strong>。我这边只写进去 164 条记录，文件已经是 104857600 字节整。所以规划磁盘要按 <code>100MB × 文件数</code> 算，按记录条数估会严重低估。</p>
@@ -338,11 +399,12 @@ DMSQL executed successfully</code></pre>
 <p>一条命令全查出来：</p>
 <pre class="code"><code class="lang-sql">select para_name, para_value from v$dm_ini where para_name like '%AUDIT%' order by para_name;</code></pre>
 <p><strong>交付时该改的是 <code>AUDIT_KEEP_DAYS</code>。</strong>默认 0 意味着没有任何保留承诺，而网络安全法第二十一条要求网络日志留存不少于六个月，测评会看这一项。把它设到 180，是一条能当场查给测评看的参数。改完的淘汰行为本文没有实测，动生产参数前先在测试库验一遍。</p>
+<p>如果按上一节开了 DML 审计，还要同时管 <code>AUDIT_SPACE_LIMIT</code>——它默认 0，就是不设上限。这两个参数是一对：<code>AUDIT_KEEP_DAYS</code> 管「留多久」，<code>AUDIT_SPACE_LIMIT</code> 管「最多占多大」。只设前者不设后者，写入量一上来照样能把 <code>audit/</code> 目录顶爆，那时候比审计没开更难受。</p>
 
 <h2>对着条款说</h2>
 <p>GB/T 22239-2019 的 8.1.4.3 是安全审计，四条要求跟上面的配置基本对得上：</p>
 <ul>
-<li><strong>a) 覆盖每个用户和重要安全事件</strong> → <code>'ALL'</code> 是对所有用户生效，别为了少记点数据配成指定用户。</li>
+<li><strong>a) 覆盖每个用户和重要安全事件</strong> → 第二个参数写 <code>'NULL'</code> 才是对全部用户生效；写成具体用户名，就只覆盖那几个人，这一项直接不合格。想省开销就收窄审计类型或对象范围（见上一节），<b>别动用户范围</b>。</li>
 <li><strong>b) 记录含日期时间、用户、事件类型、是否成功</strong> → <code>OPTIME</code> / <code>USERNAME</code> / <code>OPERATION</code> / <code>SUCC_FLAG</code> 正好四列。</li>
 <li><strong>c) 定期备份、防止被删改</strong> → 内置审计自己做不到，得配合文件权限和备份策略；这也是它的边界，下面说。</li>
 <li><strong>d) 保护审计进程，防止未经授权中断</strong> → 别「测评的人走了就关掉」。按需开启、事后收敛可以，但收敛完仍要覆盖 a) 的范围；长期关着是硬伤。</li>
