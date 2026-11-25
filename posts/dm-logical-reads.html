@@ -92,6 +92,10 @@
 <tr><td>4</td><td>点执行</td><td>跟平时执行一样，快捷键也行</td></tr>
 </table>
 <p>两者的区别工具里写得很清楚：<code>TRACE</code> 会<strong>显示结果集</strong>，再加执行计划和监控信息；<code>TRACEONLY</code> 不显示结果集，只给计划和统计。只想看逻辑读，选 <code>TRACEONLY</code>，省得刷一屏数据。</p>
+<figure style="margin:22px 0 30px">
+  <img src="../assets/img/dm-manager-trace-logical-reads.png" alt="达梦管理工具里选中 SQL、点开默认显示 INDEX 的下拉框选 TRACEONLY，执行后 Statistics 面板显示 logical reads 65" width="1477" height="1448" loading="lazy">
+  <figcaption style="font-size:12.5px;color:var(--text-3);line-height:1.7;margin-top:-4px">四步就在这张图里：<b>①</b> 选中 SQL <b>②</b> 点「手动提交」右边那个下拉（默认显示 <code>INDEX</code>，点开才看到下面两项）<b>③</b> 选 <code>TRACEONLY</code> <b>④</b> 执行。下面 Statistics 里的 <code>logical reads</code> 就是我们要的那个数——<strong>这张是 65，我这边另一次执行是 59</strong>，同一个 SQL 换个会话就差出几个页，正好说明这个数只能纵向比，别横向比。</figcaption>
+</figure>
 <p>执行完，下面「消息」窗口先是执行计划，再往下是 <code>Statistics</code> 面板。我在测试机上执行 <code>select * from dual</code>，出来是这样：</p>
 <pre class="code"><code>Statistics
 ----------------------------------------------------------
@@ -111,7 +115,7 @@
 <p>盯住 <code>logical reads</code> 这一行就行。连查一个 <code>dual</code> 都要 59 次，不是它读了一行数据，而是<strong>这个会话里第一次执行</strong>要先把解析结果和字典页摸一遍——同一条再执行第二次就归零了。所以这个数<strong>不要横向比，要纵向比</strong>：同一个 SQL 改前改后各跑一次。</p>
 <p>顺带说一个总被问的字段：<code>rows processed</code> 对 SELECT 恒为 0，达梦在这一栏只记 DML 影响行数；返回了多少行看上面的 <code>rows got</code>（管理工具里看结果集）。</p>
 <blockquote><p>这个下拉默认停在 <code>INDEX</code>，很多人以为工具只能看执行计划，就是因为没点开过它。<code>INDEX</code> 只是把计划里的扫描方式标出来，不给统计。</p>
-<p>说明一下边界：我的测试环境是 Linux 服务器，开不了这个客户端，所以上面四步是照界面写的；数字来自下一节命令行那条路，两边 <code>Statistics</code> 的字段和含义完全一致。</p></blockquote>
+<p>说明一下边界：上面的界面和截图来自 Windows 客户端，我的测试实例跑在 Linux 服务器上，开不了这个客户端，所以正文里那段数字是走命令行跑出来的——两边 <code>Statistics</code> 的字段和含义完全一致，唯一要留意的就是这个数每次执行都可能有出入。</p></blockquote>
 
 <h2>入口二：disql 里两行</h2>
 <p>没有图形工具，或者要连的库在服务器另一头，用命令行。打开 disql 连上库，先开统计开关，再执行 SQL：</p>
