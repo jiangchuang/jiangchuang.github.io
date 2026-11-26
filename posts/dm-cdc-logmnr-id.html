@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Flink CDC 接达梦：卡住你的不是连接器，是日志里的 ID · 达梦手记</title>
-<meta name="description" content="开 RLOG_APPEND_LOGIC 只是第一关。实测 DM8：参数为 0 时整个归档文件挖不出任何记录；改 1 后 DML 全在，但 DML 记录的 TABLE_NAME 是空的，SQL_REDO 里模式名表名列名全是 ID 占位（INSERT INTO "150994945"."OBJ# 1035"）。本文给出 0/1 两档实测原文、ID 翻译方法、以及 LOGMNR 会话级这个必踩的坑。">
+<meta name="description" content="先给一条能从头跑到尾的路：建表造五条 DML、切归档、一个会话挖出来、两条 SQL 把 ID 翻成表名列名，六步实测输出原样贴。三关照旧讲透：RLOG_APPEND_LOGIC 为 0 时整个归档挖不出任何记录；DML 记录的 TABLE_NAME 为空；SQL_REDO 里的模式、表、列都是 ID 占位，列序号还从 0 起算。">
 <link rel="stylesheet" href="../assets/site.css">
 <script>
 (function(){
@@ -70,14 +70,105 @@
     <span class="cat">日常运维</span>
   </div>
   <div class="content">
-<blockquote><p>本文所有命令和输出都在 DM8（8.1.3.140，Rocky Linux 8.6，单机）上实跑取得，原文照抄，没有改写。Flink 侧的连接器行为本文未实测，涉及处一律标注，不给数字。</p></blockquote>
+<blockquote><p>本文所有命令和输出都是在同一台 Rocky Linux 8.6 上实跑取得，原文照抄，没有改写。三关的对照数字来自 8.1.3.140（2026-10-31）；2026-11 复跑时实例已升级到 8.4（<code>0x7000d</code>），「先跑通」那一节按 8.4 重跑了一遍，输出原样贴出，两版对不上的地方单独标注。Flink 侧的连接器行为本文未实测，涉及处一律标注，不给数字。</p></blockquote>
 
 <h2>参数开了，你看到的还是看不懂</h2>
 <p>按网上教程配完 CDC，参数也改了、实例也重启了，兴冲冲去查<code>V$LOGMNR_CONTENTS</code>，屏幕上出来的是这个：</p>
-<pre class="code"><code>INSERT INTO "150994945"."OBJ# 1035"("COL 1", "COL 2", "COL 3", "COL 4") VALUES (...)</code></pre>
-<p>三个问号就冒出来了：150994945 是谁，OBJ# 1035 是哪张表，COL 1 又是哪一列。</p>
+<pre class="code"><code>INSERT INTO "150994945"."OBJ# 1051"("COL 1", "COL 2", "COL 3") VALUES (...)</code></pre>
+<p>三个问号就冒出来了：150994945 是谁，OBJ# 1051 是哪张表，COL 1 又是哪一列。</p>
 <p>这不是你配错了，也不是驱动版本低。达梦的日志挖掘结果本来就是这样：它给的是对象编号，不是名字。要变成能读的东西，得自己查字典表翻译。</p>
 <p>这篇文章把达梦这一侧的三个关说清楚。三关都过了，数据才轮到连接器去读。</p>
+<p>不过先别看坑。下面是一条能从头跑到尾的路：建表、造五条 DML、切归档、挖出来、翻成人话，六步，输出全是原样贴的。跑通了再回头看三关，你会知道每一关在防什么；跑不通，直接对号入座。</p>
+
+<h2>先跑通：从建表到读出一条变更，六步</h2>
+<p>先决条件两条：实例开着归档，<code>RLOG_APPEND_LOGIC</code> 非 0。第 0 步先查这两项，都满足了再往下走。每段都能单独复制，唯独第 3、4 步必须在<strong>同一个连接</strong>里连着跑，原因见「LOGMNR 是会话级的」。</p>
+
+<h3>第 0 步：先看两个前提</h3>
+<pre class="code"><code class="lang-sql">select para_name, para_value from v$dm_ini where para_name = 'RLOG_APPEND_LOGIC';
+select arch_mode from v$database;</code></pre>
+<pre class="code"><code>PARA_NAME           PARA_VALUE
+------------------- ----------
+RLOG_APPEND_LOGIC   1
+
+ARCH_MODE
+---------
+Y</code></pre>
+<p>两个都对不上就先别往下走：参数是 <code>0</code>，挖出来必然是空的（见第一关）；归档是 <code>N</code>，先开归档再回来。</p>
+
+<h3>第 1 步：造一批能认出来的数据</h3>
+<pre class="code"><code class="lang-sql">drop table if exists T_ORDER;
+create table T_ORDER (id int primary key, status varchar(10), amount number(10,2));
+insert into T_ORDER values (1, 'NEW', 100.00);
+insert into T_ORDER values (2, 'NEW', 200.00);
+insert into T_ORDER values (3, 'NEW', 300.00);
+update T_ORDER set status = 'PAID' where id = 2;
+delete from T_ORDER where id = 3;
+commit;</code></pre>
+<p>三插一改一删，正好覆盖三种 DML，数据量小到肉眼能核对——后面翻译对不对，一眼就能看出来。</p>
+
+<h3>第 2 步：切归档，拿到要挖的文件</h3>
+<pre class="code"><code class="lang-sql">alter system switch logfile;
+select name from v$archived_log where sequence# = (select max(sequence#) from v$archived_log);</code></pre>
+<pre class="code"><code>/dmdata/dmarch/DAMENG/ARCHIVE_LOCAL1_0x7674C811_EP0_2026-11-26_12-26-49.redo</code></pre>
+<p><code>DBMS_LOGMNR</code> 只认归档文件，不切的话这批操作还留在当前日志里。文件名不用自己拼，取 <code>max(sequence#)</code> 拿到的就是上一步刚切出来的那个。</p>
+
+<h3>第 3 步：在同一个会话里挖出来</h3>
+<pre class="code"><code class="lang-sql">call dbms_logmnr.add_logfile('/dmdata/dmarch/DAMENG/ARCHIVE_LOCAL1_0x7674C811_EP0_2026-11-26_12-26-49.redo', 1);
+call dbms_logmnr.start_logmnr();
+select operation, count(*) as cnt from v$logmnr_contents group by operation order by operation;
+call dbms_logmnr.end_logmnr();</code></pre>
+<pre class="code"><code>OPERATION  CNT
+---------  ---
+COMMIT     3
+DDL        2
+DELETE     1
+INSERT     3
+START      3
+UPDATE     1
+
+6 rows got</code></pre>
+<p>上面 6 行是分组结果，加起来 13 条记录（3+2+1+3+3+1），其中 5 条 DML，一条不少。到这里只能确认「挖到了」——内容还是天书，下一步翻译。</p>
+
+<h3>第 4 步：一条 SQL 把 ID 翻成人话</h3>
+<pre class="code"><code class="lang-sql">set linesize 220
+call dbms_logmnr.add_logfile('/dmdata/dmarch/DAMENG/ARCHIVE_LOCAL1_0x7674C811_EP0_2026-11-26_12-26-49.redo', 1);
+call dbms_logmnr.start_logmnr();
+select to_char(l.timestamp, 'hh24:mi:ss') as ts, l.operation as op,
+       s.name || '.' || t.name as tbl, l.row_id, l.sql_redo
+  from v$logmnr_contents l
+  join sysobjects s on to_char(s.id) = l.seg_owner
+  join sysobjects t on t.id = l."DATA_OBJ#"
+ where l.operation in ('INSERT','UPDATE','DELETE')
+ order by l.scn, l.row_id;
+call dbms_logmnr.end_logmnr();</code></pre>
+<pre class="code"><code>TS        OP      TBL             ROW_ID             SQL_REDO
+--------  ------  --------------  -----------------  ----------------------------------------------------------------
+12:26:56  INSERT  SYSDBA.T_ORDER  AAAAAAAAAAAAAAAAAB  INSERT INTO "150994945"."OBJ# 1051"("COL 1", "COL 2", "COL 3") VALUES(1, 'NEW', 100);
+12:26:56  INSERT  SYSDBA.T_ORDER  AAAAAAAAAAAAAAAAAC  INSERT INTO "150994945"."OBJ# 1051"("COL 1", "COL 2", "COL 3") VALUES(2, 'NEW', 200);
+12:26:56  INSERT  SYSDBA.T_ORDER  AAAAAAAAAAAAAAAAAD  INSERT INTO "150994945"."OBJ# 1051"("COL 1", "COL 2", "COL 3") VALUES(3, 'NEW', 300);
+12:26:56  UPDATE  SYSDBA.T_ORDER  AAAAAAAAAAAAAAAAAC  UPDATE "150994945"."OBJ# 1051" SET "COL 2" = 'PAID' WHERE "KEY 1:COL 1" = 2 AND ROWID = 'AAAAAAAAAAAAAAAAAC';
+12:26:56  DELETE  SYSDBA.T_ORDER  AAAAAAAAAAAAAAAAAD  DELETE FROM "150994945"."OBJ# 1051" WHERE "KEY 1:COL 1" = 3 AND ROWID = 'AAAAAAAAAAAAAAAAAD';</code></pre>
+<p>三个 join 条件各管一件事，少一个就翻不出来：</p>
+<table>
+<tr><th style="width:32%">条件</th><th>解决什么</th></tr>
+<tr><td><code>t.id = l."DATA_OBJ#"</code></td><td>表 ID → 表名。字段名里带 <code>#</code>，我习惯加双引号；实测不加也能跑，两种写法都认</td></tr>
+<tr><td><code>to_char(s.id) = l.seg_owner</code></td><td>模式 ID → 模式名。<strong>用字符串比对，不用 <code>to_number</code></strong>：DDL 行的这一列存的是 <code>'SYSDBA'</code>，强转会报 <code>[-6128]:Invalid number.</code>（我第一版就是这么写的）</td></tr>
+<tr><td><code>order by l.scn</code></td><td>按事务顺序排。三条 INSERT 落在同一秒里，不排序的话它们的先后是没有保证的</td></tr>
+</table>
+
+<h3>第 5 步：把 <code>COL 1</code> 换成列名</h3>
+<pre class="code"><code class="lang-sql">select c.colid + 1 as col_no, c.name
+  from syscolumns c
+ where c.id = (select id from sysobjects where name = 'T_ORDER' and subtype$ = 'UTAB')
+ order by c.colid;</code></pre>
+<pre class="code"><code>COL_NO  NAME
+------  ------
+1       ID
+2       STATUS
+3       AMOUNT</code></pre>
+<p>注意 <code>colid</code> 是<strong>从 0 开始</strong>的，而 <code>SQL_REDO</code> 里的 <code>COL 1</code> 指第一列——所以上面要写 <code>colid + 1</code>。差这一个 1，所有字段集体错位一格，还不报错。</p>
+<p>拿这张表回看第 4 步那条 UPDATE：<code>SET "COL 2" = 'PAID' WHERE "KEY 1:COL 1" = 2</code>，翻过来就是「把 <code>id = 2</code> 的 <code>status</code> 改成 <code>PAID</code>」，跟第 1 步做的完全对上。</p>
+<blockquote><p><strong>这一节的边界。</strong>演示在 8.4 上跑的（同一台 Rocky Linux 8.6），三关里的对照数字来自 8.1.3.140。两版在我跑到的这部分行为一致：DML 的 <code>TABLE_NAME</code> 依旧为空、<code>SEG_OWNER</code> 依旧是对象 ID、<code>colid</code> 依旧从 0 开始。<code>V$LOGMNR_CONTENTS</code> 的列数在两版不一样（8.4 实测 57 列），照抄字段名之前先 <code>desc v$logmnr_contents</code> 看一眼。</p></blockquote>
 
 <h2>第一关：参数不是「必须等于 1」，是「必须非 0」</h2>
 <p>网上流传最广的一句是「必须 <code>RLOG_APPEND_LOGIC=1</code>，否则 <code>V$LOGMNR_CONTENTS</code> 永远为空」。</p>
@@ -112,59 +203,51 @@ systemctl restart DmServiceDMSERVER</code></pre>
 
 <h2>第二关：DML 记录的 <code>TABLE_NAME</code> 是空的</h2>
 <p>这一关最阴，它让你以为自己挖到了，其实全被过滤掉了。</p>
-<p>我第一遍查用的就是最自然的那句：</p>
-<pre class="code"><code class="lang-sql">select count(*) from v$logmnr_contents where table_name = 'LOGCASE_T';</code></pre>
-<p>返回 2，看着像有数据。但紧接着按操作类型分组，发现这 2 条都是 <code>DDL</code>——3 条 INSERT、1 条 UPDATE、1 条 DELETE 全不见了。</p>
+<p>还是上面那批数据。最自然的那句是：</p>
+<pre class="code"><code class="lang-sql">select count(*) from v$logmnr_contents where table_name = 'T_ORDER';</code></pre>
+<p>返回 2，看着像有数据。但按操作类型再分一次组，这 2 条全是 <code>DDL</code>——3 条 INSERT、1 条 UPDATE、1 条 DELETE 全不见了。</p>
 <p>原因：只有 DDL 记录的 <code>TABLE_NAME</code> 有值，DML 记录的 <code>TABLE_NAME</code> 是 NULL。</p>
-<p>改成不带表名过滤，看全貌：</p>
-<pre class="code"><code class="lang-sql">select operation, table_name, seg_owner, row_id from v$logmnr_contents where rownum &lt;= 6;</code></pre>
+<p>把这两类记录摆在一起看，差别很直白：</p>
+<pre class="code"><code class="lang-sql">select operation, table_name, seg_owner, row_id from v$logmnr_contents
+ where operation in ('DDL','INSERT') order by operation, scn;</code></pre>
 <pre class="code"><code>OPERATION  TABLE_NAME  SEG_OWNER     ROW_ID
 ---------  ----------  ------------  ------------------
-START      &lt;null&gt;      &lt;null&gt;        &lt;null&gt;
-DDL        LOGCASE_T   SYSDBA        &lt;null&gt;
-COMMIT     &lt;null&gt;      &lt;null&gt;        &lt;null&gt;
+DDL        T_ORDER     SYSDBA        &lt;null&gt;
+DDL        T_ORDER     SYSDBA        &lt;null&gt;
 INSERT     &lt;null&gt;      150994945     AAAAAAAAAAAAAAAAAB
-...</code></pre>
+INSERT     &lt;null&gt;      150994945     AAAAAAAAAAAAAAAAAC
+INSERT     &lt;null&gt;      150994945     AAAAAAAAAAAAAAAAAD</code></pre>
 <p>能定位到 DML 的只剩三个字段：<code>SEG_OWNER</code>（是对象 ID，不是用户名）、<code>ROW_ID</code>、<code>DATA_OBJ#</code>。</p>
 <blockquote><p>所以按表名过滤 DML 这件事，在达梦上必须先自己翻译出表名。照抄 Oracle 那句 <code>where table_name = '...'</code>，得到的结果会安静地少掉九成数据——不报错，只是不对。</p></blockquote>
 
-<h2>第三关：ID 要自己查字典翻译</h2>
-<p>回到那条大家都看不懂的 INSERT。把它涉及的三个 ID 拿去查 <code>SYSOBJECTS</code>：</p>
-<pre class="code"><code class="lang-sql">select 'OBJ' as src, id, name, type$ from sysobjects where id = 1035;
-select 'SEG' as src, id, name, type$ from sysobjects where id = 150994945;
-select 'USR' as src, id, name, type$ from sysobjects where id = 50331649;</code></pre>
-<pre class="code"><code>SRC  ID          NAME        TYP
----  ----------  ----------  ------
-OBJ  1035        LOGCASE_T   SCHOBJ
-SEG  150994945   SYSDBA      SCH
-USR  50331649   SYSDBA      UR</code></pre>
-<p>对上了。<code>SQL_REDO</code> 里的结构是这样的对应关系：</p>
+<h2>第三关：三个 ID 各是谁</h2>
+<p>第 4 步那两个 join 只是把 ID 换成了名字。要知道它换的是哪三个东西，才不会在别的库上写错条件——一条 DML 记录里同时出现三个 ID，各是各的：</p>
+<table>
+<tr><th style="width:24%">字段</th><th style="width:16%">演示里的值</th><th style="width:24%">是什么</th><th>在 <code>sysobjects</code> 里</th></tr>
+<tr><td><code>USERNAME</code></td><td>50331649</td><td>用户 ID</td><td><code>type$=UR</code>、<code>subtype$=USER</code></td></tr>
+<tr><td><code>SEG_OWNER</code></td><td>150994945</td><td>模式（SCHEMA）ID</td><td><code>type$=SCH</code>、<code>subtype$</code> 为空</td></tr>
+<tr><td><code>DATA_OBJ#</code></td><td>1051</td><td>表 ID</td><td><code>type$=SCHOBJ</code>、<code>subtype$=UTAB</code></td></tr>
+</table>
+<p>两个 <code>SYSDBA</code> 会同时出现在 <code>sysobjects</code> 里：<code>50331649</code> 是用户，<code>150994945</code> 是模式。所以按名字反查容易撞车，按 ID 查才对得上号。</p>
+<p><code>SQL_REDO</code> 里的写法和翻译方式：</p>
 <table>
 <tr><th style="width:210px">日志里写的</th><th style="width:150px">实际是什么</th><th>怎么翻译</th></tr>
 <tr><td><code>"150994945"</code></td><td>模式（SCHEMA）ID</td><td><code>sysobjects.id</code> → 模式名</td></tr>
-<tr><td><code>"OBJ# 1035"</code></td><td>表 / 对象 ID</td><td><code>sysobjects.id</code> → 对象名</td></tr>
-<tr><td><code>"COL 1"</code>…<code>"COL 4"</code></td><td>列序号（不是列名）</td><td><code>syscolumns</code> 按列序反查</td></tr>
-<tr><td><code>USERNAME</code> = <code>50331649</code></td><td>用户 ID</td><td><code>sysobjects</code>（type=<code>UR</code>）</td></tr>
+<tr><td><code>"OBJ# 1051"</code></td><td>表 / 对象 ID</td><td><code>sysobjects.id</code> → 对象名</td></tr>
+<tr><td><code>"COL 1"</code>…<code>"COL 3"</code></td><td>列序号（不是列名）</td><td><code>syscolumns</code> 按 <code>colid + 1</code> 反查</td></tr>
+<tr><td><code>USERNAME</code> = <code>50331649</code></td><td>用户 ID</td><td><code>sysobjects</code>（<code>type$=UR</code>）</td></tr>
 </table>
 <p>所以达梦的日志挖掘给你的是「谁、对哪个对象、做了哪个操作、旧值新值是什么」，但「对象叫什么、哪一列叫什么」这一层，留给调用方自己解。</p>
 <p>这也是为什么很多自己写的 CDC 脚本能跑却对不上数据——它按列序去映射，一旦表加过列、改过列顺序，就对歪了。</p>
 
 <h2>顺带一个必踩的坑：LOGMNR 是会话级的</h2>
-<p>这些操作必须在同一个数据库连接里完成：</p>
-<pre class="code"><code class="lang-sql">call dbms_logmnr.add_logfile('/dmdata/dmarch/DAMENG/ARCHIVE_LOCAL1_..._2026-10-31_10-03-50.redo', 1);
-call dbms_logmnr.start_logmnr();
-select count(*) from v$logmnr_contents;     -- 必须在 start 之后、同一个连接里
-call dbms_logmnr.end_logmnr();</code></pre>
-<p>换一个连接去查，报的是这句：</p>
+<p>第 3、4 步那四行必须在同一个数据库连接里完成。用 disql 一次跑完没问题（本来就是一个会话），用驱动写脚本最容易在这里翻车——<code>add_logfile</code> 和 <code>start_logmnr</code> 是会话级的，换一个连接去查，报的是这句：</p>
 <pre class="code"><code>dm.jdbc.driver.DMException: dbms_logmnr.start_logmnr() must be invoked before selecting from v$logmnr_contents</code></pre>
-<p>所以「用 A 工具 start、用 B 工具查」这条路走不通。用 disql 一次跑完没问题（同一个会话），
-用驱动写脚本就很容易在这里翻车。</p>
+<p>所以「用 A 工具 start、用 B 工具查」这条路走不通。写脚本时这四步要绑在同一个物理连接上：会话级的意思是「连上之后才有状态」，换一条连接，状态就没了。</p>
 
-<h2>切归档这一步，别漏</h2>
-<p>只改了参数、只跑了 DML，归档文件还没切换的话，那批操作可能还在当前日志里没落盘成归档。
-<code>DBMS_LOGMNR</code> 只认归档日志，所以要显式切一下：</p>
-<pre class="code"><code class="lang-sql">alter system switch logfile;</code></pre>
-<p>切完去 <code>V$ARCHIVED_LOG</code> 按 <code>SEQUENCE#</code> 倒序看最新那个文件，路径直接用它的。别自己拼文件名。</p>
+<h2>切归档这一步，为什么不能省</h2>
+<p>第 2 步只写了一行 <code>alter system switch logfile</code>，它是最容易被跳过的一步。原因：<code>DBMS_LOGMNR</code> 只认归档文件，刚做完的 DML 还写在当前在线日志里，不切的话归档文件里根本没有它——表现出来就是「明明刚改了数据，挖出来是空的」。</p>
+<p>切完按 <code>SEQUENCE#</code> 倒序取最新那个文件，路径直接用它的，别自己拼文件名（文件名里的时间戳是这份日志<strong>开始</strong>写的时刻，不是切归档的时刻，按当前时间拼一定拼错）。</p>
 <blockquote><p>顺带一句：<code>alter system</code> 这类语句在 JDBC 下会报
 <code>Operation does not support using PREPARE way</code>——不是权限问题，是它不接受预处理方式。
 写脚本时遇到这句，换成直接 <code>Statement.execute()</code> 就好。</p></blockquote>
@@ -202,8 +285,9 @@ call dbms_logmnr.end_logmnr();</code></pre>
 <p>因为 DML 记录的 <code>TABLE_NAME</code> 是 NULL（见第二关）。要么先翻译出对象 ID 再按
 <code>SEG_OWNER</code> 过滤，要么去掉表名条件看全量。</p>
 
-<h3><code>V$LOGMNR_CONTENTS</code> 有 63 列，常用的就那几个？</h3>
-<p><code>SCN</code>、<code>TIMESTAMP</code>、<code>XID</code>、<code>OPERATION</code>、<code>OPERATION_CODE</code>、
+<h3><code>V$LOGMNR_CONTENTS</code> 到底有多少列，常用的就那几个？</h3>
+<p>8.4 上 <code>desc</code> 出来是 <strong>57 列</strong>（首发时在 8.1.3.140 上记的是 63 列，没逐版本核对差在哪，照抄字段名前先 <code>desc</code> 一下）。
+常用的：<code>SCN</code>、<code>TIMESTAMP</code>、<code>XID</code>、<code>OPERATION</code>、<code>OPERATION_CODE</code>、
 <code>SEG_OWNER</code>、<code>ROW_ID</code>、<code>DATA_OBJ#</code>、<code>USERNAME</code>、
 <code>SQL_REDO</code>、<code>SQL_UNDO</code>、<code>UNDO_VALUE</code>、<code>REDO_VALUE</code>。
 另外 <code>XID</code> 是二进制，直接打印会把终端当成二进制文件处理，记得转成十六进制再看。</p>

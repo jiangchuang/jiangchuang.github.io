@@ -105,7 +105,7 @@
    "c": "日常运维",
    "d": "2026-10-31",
    "u": "posts/dm-cdc-logmnr-id.html",
-   "x": "开 RLOG_APPEND_LOGIC 只是第一关。实测 DM8：参数为 0 时整个归档文件挖不出任何记录；改 1 后 DML 全在，但 DML 记录的 TABLE_NAME 是空的，SQL_REDO 里模式名表名列名全是 ID 占位（INSERT INTO \"150994945\".\"OBJ# 1035\"）。含 0/1 两档实测原文、ID 翻译方法与 LOGMNR 会话级这个必踩的坑。"
+   "x": "先给一条能从头跑到尾的路：建表造五条 DML、切归档、一个会话里挖出来、两条 SQL 把 ID 翻成表名列名，六步实测输出原样贴，COL 序号从 0 起算这个坑也在里面。三关再说透：RLOG_APPEND_LOGIC 为 0 时整个归档挖不出任何记录；DML 记录的 TABLE_NAME 是空的；SQL_REDO 里的模式、表、列全是 ID 占位（INSERT INTO \"150994945\".\"OBJ# 1051\"）。另含 LOGMNR 会话级限制与切归档的必要性。"
   },
   {
    "t": "Python 连接达梦：三条通道怎么选（disql / dmPython / JDBC）",
