@@ -169,7 +169,7 @@ SELECT SERIES_NO AS "序列号", EXPIRED_DATE AS "到期日" FROM V$LICENSE;</co
     PROJECT_NAME AS "项目名称",
     CLUSTER_TYPE AS "集群类型",
     DECODE(SERVER_TYPE, 1, '正式版', 2, '测试版', 3, '试用版', '其他') AS "授权类型",
-    DECODE(SERVER_SERIES, 'P', '单机版', 'S', '标准版', 'E', '企业版', 'A', '安全版', 'T', '可信版', 'X', '定制版', '其他') AS "产品版本"
+    DECODE(SERVER_SERIES, 'P', '个人版', 'S', '标准版', 'E', '企业版', 'A', '安全版', 'T', '可信版', 'X', '定制版', 'D', '开发版', '其他') AS "产品版本"
 FROM V$LICENSE;</code></pre>
 <hr>
 <h3>四、三个最容易翻车的地方</h3>

@@ -163,7 +163,7 @@ SELECT STATUS$, MODE$ FROM V$INSTANCE;</code></pre>
   FROM V$LICENSE;</code></pre>
 <p>实测输出（竖线是我加的分隔，原表是横向排列）：</p>
 <pre class="code"><code>序列号      | 2027-08-03 | DEVELOP USER | (空) | 1111 | 数据守护、MPP、读写分离、DSC | 试用版 | 开发版</code></pre>
-<blockquote><p>⚠️ 两处照抄会出错的地方。<b>一是 <code>SERVER_SERIES</code> 的 <code>D</code></b>：网上流传的 <code>DECODE</code> 大多只写到 <code>P/S/E/A/T/X</code>，而试用包返回的是 <code>D</code>（开发版），照抄就翻译成"其他"，看着像没授权。<b>二是别把这个字段和 <code>SERVER_SERIES</code> 搞混</b>——前者是"哪种集群"，后者是"哪个版本"，两个字段都能 <code>DECODE</code>，写串了很难自查。</p></blockquote>
+<blockquote><p>⚠️ 两处照抄会出错的地方。<b>一是 <code>SERVER_SERIES</code> 的 <code>D</code></b>：网上流传的 <code>DECODE</code> 大多只写到 <code>P/S/E/A/T/X</code>，漏了 <code>D</code>（开发版）这个合法取值，遇到就翻译成"其他"，看着像没授权。<b>二是别把 <code>CLUSTER_TYPE</code> 和 <code>SERVER_SERIES</code> 搞混</b>——前者是"哪种集群"，后者是"哪个版本"，两个字段都能 <code>DECODE</code>，写串了很难自查。<b>三、<code>SERVER_SERIES</code> 跟"是不是试用"没关系</b>：它只看授权文件里标的是哪个产品系列，<code>SERVER_TYPE=3</code> 的试用授权照样可以返回 <code>E</code>（企业版）。判断是不是试用，看 <code>SERVER_TYPE</code>，别看 <code>SERVER_SERIES</code>。</p></blockquote>
 <p>那这条判据到底怎么用？<b>只用它的 0</b>：</p>
 <pre class="code"><code class="lang-sql">-- 第 3 位为 0 就是"这套库不可能跑读写分离"，不用再往下查了
 SELECT SUBSTR(CLUSTER_TYPE, 3, 1) AS 读写分离授权 FROM V$LICENSE;</code></pre>
