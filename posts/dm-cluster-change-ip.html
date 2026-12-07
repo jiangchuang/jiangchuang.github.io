@@ -110,7 +110,7 @@
 
 <h2>二、动手之前：先把 IP 到底藏在哪扫一遍</h2>
 <p>别信「改 dm.ini 里的 MAL_HOST」这类说法。与其记哪些文件要改，不如让机器自己告诉你。停集群之后，一条命令扫整个数据目录：</p>
-<pre class="code"><code class="lang-bash">grep -rl "192\.168\.80" /dmdata 2&gt;/dev/null | grep -v "/log/"</code></pre>
+<pre class="code"><code class="lang-bash">grep -rl "192\.0\.2\.1[12]" /dmdata 2&gt;/dev/null | grep -v "/log/"</code></pre>
 <p>实测输出（这就是全部答案，一个不多一个不少）：</p>
 <pre class="code"><code>/dmdata/DAMENG/dmmal.ini
 /dmdata/dmmonitor.ini
@@ -182,12 +182,12 @@ ps -ef | grep -E "dmwatcher|dmmonitor|dmserver /dmdata" | grep -v grep</code></p
 
 <h3>第 3 步：改 dmmal.ini，两台都改</h3>
 <p>用 <code>sed</code> 批量替换最不容易漏，主备两份一起改：</p>
-<pre class="code"><code class="lang-bash">sed -i 's/192\.168\.80\.11/192.0.2.31/g; s/192\.168\.80\.12/192.0.2.32/g' /dmdata/DAMENG/dmmal.ini
-sed -i 's/192\.168\.80\.11/192.0.2.31/g; s/192\.168\.80\.12/192.0.2.32/g' /dmdata/DAMENG2/dmmal.ini</code></pre>
+<pre class="code"><code class="lang-bash">sed -i 's/192\.0\.2\.11/192.0.2.31/g; s/192\.0\.2\.12/192.0.2.32/g' /dmdata/DAMENG/dmmal.ini
+sed -i 's/192\.0\.2\.11/192.0.2.31/g; s/192\.0\.2\.12/192.0.2.32/g' /dmdata/DAMENG2/dmmal.ini</code></pre>
 <blockquote><p>按你自己环境改这两个 IP 的替换串。<b>别只改一台</b>，改完两台都 <code>grep</code> 一遍再往下走。</p></blockquote>
 
 <h3>第 4 步：改 dmmonitor.ini</h3>
-<pre class="code"><code class="lang-bash">sed -i 's/192\.168\.80\.11/192.0.2.31/g; s/192\.168\.80\.12/192.0.2.32/g' /dmdata/dmmonitor.ini
+<pre class="code"><code class="lang-bash">sed -i 's/192\.0\.2\.11/192.0.2.31/g; s/192\.0\.2\.12/192.0.2.32/g' /dmdata/dmmonitor.ini
 grep MON_DW_IP /dmdata/dmmonitor.ini</code></pre>
 <p>改完应该长这样：</p>
 <pre class="code"><code>[GRP1]

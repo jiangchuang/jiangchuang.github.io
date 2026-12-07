@@ -126,7 +126,7 @@ systemctl list-units --type=service | grep -i DmMonitor
 # 3) 辅助佐证：谁在写监视器日志，监视器就在哪台
 ls -lt /dmdata/dmmon/DAMENG/log/ | head -3</code></pre>
 <blockquote><p>别被「有程序、有配置」骗了。集群部署时主备两台通常都装全了软件，<code>bin/dmmonitor</code> 两台都有，配置文件也可能各留一份。只有 <code>ps</code> 里的进程行（或服务状态 <code>active running</code>）才能证明监视器跑在这台。</p>
-<p>实测：主库 135 上 <code>/home/dmdba/dmdbms/bin/dmmonitor</code> 文件存在、<code>dmmonitor_manual.ini</code> 也在，但 <code>ps</code> 里只有 <code>dmwatcher</code> 和 <code>dmserver</code>，真正的确认监视器跑在备库 136，由系统服务 <code>DmMonitorServiceDBMM</code> 拉起。</p>
+<p>实测：主库上 <code>/home/dmdba/dmdbms/bin/dmmonitor</code> 文件存在、<code>dmmonitor_manual.ini</code> 也在，但 <code>ps</code> 里只有 <code>dmwatcher</code> 和 <code>dmserver</code>，真正的确认监视器跑在备库，由系统服务 <code>DmMonitorServiceDBMM</code> 拉起。</p>
 <p>两台都找不到也不必执着。只要手上有一份配置，在任意一台装了达梦的机器上起一个普通监视器即可（见第 3 步）。配置里 <code>[GRP1]</code> 段的 <code>MON_DW_IP</code> 指向集群所有守护进程地址，所以从哪台机器起监视器都能管整个组。这才是「从哪个节点连都一样」的正确含义——说的是连守护进程，不是 <code>ps</code> 查进程。</p></blockquote>
 <h3>第 2 步：找到监视器进程和它的配置路径</h3>
 <p>监视器通常不在 <code>PATH</code> 里，先把它揪出来：</p>

@@ -37,7 +37,7 @@ PULL_KEEP_DAYS=30                    # 本机异地副本保留天数
 # ---- 发布 ----
 # 只发这些路径。用白名单而不是黑名单：新加一个目录时，宁可忘记发布，
 # 也不要把 infra/（含 IP、SSH 用法）或 projects/ 推上公网。
-DEPLOY_PATHS="index.html about.html search.html assets posts interactive"
+DEPLOY_PATHS="index.html about.html search.html assets posts interactive sitemap.xml robots.txt"
 MAX_FILE_MB=10                       # 单文件超过它就不许发布（改走对象存储/CDN）
 
 # ---- 本机私有值（不进公开仓）----
